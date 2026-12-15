@@ -1,0 +1,2 @@
+-keep class com.boolzzz.osmecho.data.** { *; }
+-keep class com.boolzzz.osmecho.network.** { *; }
