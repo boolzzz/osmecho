@@ -49,19 +49,21 @@ jobs:
               exit 1
             fi
           done
-          trap 'rm -f "$OSMECHO_KEYSTORE_PATH"' EXIT
+          trap 'rm -f "$OSMECHO_KEYSTORE_PATH" "$RUNNER_TEMP/cert.der"' EXIT
           printf '%s' "$OSMECHO_KEYSTORE_BASE64" | base64 --decode > "$OSMECHO_KEYSTORE_PATH"
           unset OSMECHO_KEYSTORE_BASE64
-          expected=$(keytool -exportcert -keystore "$OSMECHO_KEYSTORE_PATH" -alias "$OSMECHO_KEY_ALIAS" \
-            -storepass:env OSMECHO_STORE_PASSWORD | sha256sum | cut -d' ' -f1)
+          keytool -exportcert -keystore "$OSMECHO_KEYSTORE_PATH" -alias "$OSMECHO_KEY_ALIAS" \
+            -storepass:env OSMECHO_STORE_PASSWORD -file "$RUNNER_TEMP/cert.der"
+          expected=$(sha256sum "$RUNNER_TEMP/cert.der" | cut -d' ' -f1)
           gradle --no-daemon assembleRelease --stacktrace
           mkdir -p dist
           apk=dist/Osmecho-v1.1.0.apk
           cp app/build/outputs/apk/release/app-release.apk "$apk"
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$signer" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/verify.txt"
-          actual=$(awk '/^Signer #1 certificate SHA-256 digest:/ {print tolower($NF)}' "$RUNNER_TEMP/verify.txt")
-          pin=$(printf '%s' "$PINNED_SHA256" | tr -d ': ' | tr 'A-F' 'a-f')
+          actual=$(grep -i "Signer #1 certificate SHA-256 digest:" "$RUNNER_TEMP/verify.txt" | head -n 1 | awk "{print tolower(\$NF)}" | tr -d ":\r\n[:space:]") || actual=''
+          pin=$(printf '%s' "$PINNED_SHA256" | sed -z 's/^[[:space:]]*SHA256[[:space:]]*://I' | tr -d ":\r\n[:space:]" | tr '[:upper:]' '[:lower:]')
+          printf 'expected=%s\nactual=%s\npin=%s\n' "$expected" "$actual" "$pin"
           if [[ "$actual" != "$expected" || ( -n "$pin" && "$actual" != "$pin" ) ]]; then
             echo "::error::APK 签名 SHA-256 指纹不匹配，停止发布"
             exit 1
