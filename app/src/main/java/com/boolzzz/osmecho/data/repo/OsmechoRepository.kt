@@ -1,30 +1,26 @@
 package com.boolzzz.osmecho.data.repo
 
 import android.net.Uri
-import com.boolzzz.osmecho.data.db.GroupWithCount
-import com.boolzzz.osmecho.data.db.GroupWordCrossRef
-import com.boolzzz.osmecho.data.db.OsmechoDatabase
-import com.boolzzz.osmecho.data.db.SubtitleLineEntity
-import com.boolzzz.osmecho.data.db.VideoEntity
-import com.boolzzz.osmecho.data.db.VideoWithStats
-import com.boolzzz.osmecho.data.db.VideoWordEntity
-import com.boolzzz.osmecho.data.db.VideoWordItem
-import com.boolzzz.osmecho.data.db.WordEntity
-import com.boolzzz.osmecho.data.db.WordGroupEntity
-import com.boolzzz.osmecho.data.db.WordStatus
+import androidx.room.withTransaction
+import com.boolzzz.osmecho.data.db.*
 import com.boolzzz.osmecho.data.prefs.AppPreferences
+import com.boolzzz.osmecho.data.prefs.AppSettings
 import com.boolzzz.osmecho.domain.TextAnalyzer
-import com.boolzzz.osmecho.network.DownloadedMediaBundle
 import com.boolzzz.osmecho.network.EdgeTtsService
-import com.boolzzz.osmecho.network.LlmService
 import com.boolzzz.osmecho.network.MediaIngestionService
 import com.boolzzz.osmecho.network.TranscriptSegment
+import com.boolzzz.osmecho.network.ai.*
+import com.boolzzz.osmecho.network.asr.AudioTranscriber
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import java.io.File
 
 @Serializable
 data class BackupPayload(
@@ -38,7 +34,9 @@ data class BackupPayload(
 class OsmechoRepository(
     private val db: OsmechoDatabase,
     val prefs: AppPreferences,
-    val llm: LlmService,
+    val llm: AiGateway,
+    val transcriber: AudioTranscriber,
+    appScope: CoroutineScope,
     val tts: EdgeTtsService,
     val ingestion: MediaIngestionService
 ) {
@@ -52,13 +50,14 @@ class OsmechoRepository(
     val allWordsFlow: Flow<List<WordEntity>> = db.wordDao().observeAllWords()
 
     fun observeVideo(videoId: Long): Flow<VideoEntity?> = db.videoDao().observeVideo(videoId)
+    suspend fun cueEnd(videoId: Long, start: Long) = db.subtitleDao().cueEnd(videoId, start)
     fun observeSubtitles(videoId: Long): Flow<List<SubtitleLineEntity>> = db.subtitleDao().observeSubtitles(videoId)
     fun observeVideoWords(videoId: Long): Flow<List<VideoWordItem>> = db.wordDao().observeVideoWords(videoId)
     fun observeWord(lemma: String): Flow<WordEntity?> = db.wordDao().observeWord(lemma)
     fun observeWordsInGroup(groupId: Long): Flow<List<WordEntity>> = db.wordGroupDao().observeWordsInGroup(groupId)
     fun observeGroupIdsForWord(lemma: String): Flow<List<Long>> = db.wordGroupDao().observeGroupIdsForWord(lemma)
 
-    suspend fun ensureDefaultGroup() {
+    suspend fun ensureDefaultGroup(): Unit = db.withTransaction {
         val groups = db.wordGroupDao().getAllGroups()
         if (groups.isEmpty()) {
             db.wordGroupDao().insertGroup(
@@ -70,208 +69,255 @@ class OsmechoRepository(
         }
     }
 
+    fun observeWordOccurrences(lemma: String): Flow<List<WordContextOccurrence>> =
+        lemma.trim().lowercase().let { key ->
+            // Function words can be tapped even though they are excluded from the frequency list.
+            if (TextAnalyzer.isStopWord(key)) return@let db.subtitleDao().allCues().distinctUntilChanged()
+                .map { cues -> cues.filter { cue ->
+                    TextAnalyzer.tokenizeLineForClickableWords(cue.firstContextSentence).any { it.lemma == key }
+                } }.flowOn(Dispatchers.Default)
+            combine(db.wordDao().observeWordOccurrences(key).distinctUntilChanged(),
+                db.subtitleDao().contextLines(key).distinctUntilChanged()) { videos, lines ->
+                val byVideo = lines.groupBy { it.videoId }
+                videos.flatMap { video ->
+                    byVideo[video.videoId].orEmpty().filter { line ->
+                        TextAnalyzer.tokenizeLineForClickableWords(line.textEn).any { it.lemma == key }
+                    }.map { line -> video.copy(firstStartMs = line.startMs, firstContextSentence = line.textEn) }
+                        .ifEmpty { listOf(video) }
+                }
+            }.flowOn(Dispatchers.Default)
+        }
+
+    val packs = StudyPacks(appScope, this)
+
+    internal val imports = ImportTaskManager(appScope, db, this)
+
     suspend fun importFromUrl(
-        rawUrlInput: String,
-        saveAsVideo: Boolean,
-        onProgress: (String) -> Unit
-    ): Result<Long> = runCatching {
-        val bundle = ingestion.downloadFromUrl(rawUrlInput, saveAsVideo, onProgress).getOrThrow()
-        finalizeImportedBundle(bundle, onProgress)
+        rawUrlInput: String, saveAsVideo: Boolean, onProgress: (String) -> Unit = {}
+    ): Result<Long> {
+        val url = ingestion.extractFirstUrl(rawUrlInput)
+            ?: return Result.failure(IllegalArgumentException("未检测到有效链接"))
+        if (!url.startsWith("https://", true)) return Result.failure(IllegalArgumentException("请使用 HTTPS 链接"))
+        val platform = ingestion.detectPlatform(url)
+        return imports.enqueue(VideoEntity(title = "$platform 媒体", sourceUrl = url,
+            sourcePlatform = platform, mediaPath = "", isVideo = saveAsVideo,
+            importStage = ImportStage.DOWNLOADING), onProgress)
     }
 
     suspend fun importFromLocal(
-        mediaUri: Uri,
-        subtitleUri: Uri?,
-        onProgress: (String) -> Unit
-    ): Result<Long> = runCatching {
-        val bundle = ingestion.importLocalMedia(mediaUri, subtitleUri, onProgress).getOrThrow()
-        finalizeImportedBundle(bundle, onProgress)
-    }
+        mediaUri: Uri, subtitleUri: Uri?, onProgress: (String) -> Unit = {}
+    ): Result<Long> = imports.enqueue(VideoEntity(title = "本地媒体", sourceUrl = mediaUri.toString(),
+        sourcePlatform = "Local", mediaPath = "", isVideo = false, subtitleSourceUri = subtitleUri?.toString(),
+        importStage = ImportStage.DOWNLOADING), onProgress)
 
-    private suspend fun finalizeImportedBundle(
-        bundle: DownloadedMediaBundle,
-        onProgress: (String) -> Unit
-    ): Long {
-        val settings = prefs.getSettings()
-        var segments: List<TranscriptSegment> = bundle.subtitles
+    suspend fun retryImport(videoId: Long, onProgress: (String) -> Unit = {}): Result<Long> =
+        imports.retry(videoId, onProgress)
 
-        // If no subtitles exist, run AI Speech-to-Text
-        if (segments.isEmpty() && bundle.audioForAsrFile != null) {
-            onProgress("未找到原字幕，正在使用 ${settings.asrProvider.displayName} 转写...")
-            val asrRes = llm.transcribeAudio(settings, bundle.audioForAsrFile)
-            segments = asrRes.getOrElse { err ->
-                onProgress("AI 转写暂未完成（${err.message}），已先保存离线媒体")
-                emptyList()
+    suspend fun saveSubtitlesAndAnalyzeWords(videoId: Long, segments: List<TranscriptSegment>) =
+        withContext(Dispatchers.Default) {
+            require(segments.isNotEmpty()) { "不能使用空字幕覆盖原记录" }
+            val lines = segments.mapIndexed { index, seg ->
+                SubtitleLineEntity(videoId = videoId, indexInVideo = index, startMs = seg.startMs,
+                    endMs = seg.endMs, textEn = seg.textEn, textZh = seg.textZh)
             }
-            // Cleanup temporary asr_audio if it was separate from main video
-            if (bundle.audioForAsrFile.absolutePath != bundle.mediaFile.absolutePath) {
-                runCatching { bundle.audioForAsrFile.delete() }
+            val analyzed = TextAnalyzer.analyzeSentences(segments.map { it.textEn })
+            val words = analyzed.map { WordEntity(lemma = it.lemma, sampleSentence = it.firstContextSentence) }
+            val links = analyzed.map {
+                VideoWordEntity(videoId, it.lemma, it.frequency, it.firstContextSentence,
+                    segments[it.firstLineIndex].startMs)
             }
-        }
-
-        // Translate English subtitles to Chinese if missing & enabled & key present
-        if (segments.isNotEmpty() && segments.all { it.textZh.isBlank() } &&
-            settings.autoTranslateOnImport && settings.currentApiKey().isNotBlank()
-        ) {
-            onProgress("正在使用 AI 生成中文字幕对照...")
-            val zhList = llm.translateSubtitlesBatch(settings, segments.map { it.textEn }).getOrNull()
-            if (zhList != null && zhList.size == segments.size) {
-                segments = segments.mapIndexed { idx, seg -> seg.copy(textZh = zhList[idx]) }
+            db.withTransaction {
+                db.subtitleDao().deleteForVideo(videoId)
+                db.subtitleDao().insertAll(lines)
+                db.wordDao().insertAllIgnore(words)
+                db.wordDao().deleteVideoWords(videoId)
+                db.wordDao().insertVideoWords(links)
+                db.videoDao().updateTokenCount(videoId, links.sumOf { it.frequency })
             }
         }
 
-        onProgress("正在分析视频高频词（LingQ 词形还原）...")
-        val videoId = db.videoDao().insertVideo(
-            VideoEntity(
-                title = bundle.title,
-                sourceUrl = bundle.sourceUrl,
-                sourcePlatform = bundle.sourcePlatform,
-                mediaPath = bundle.mediaFile.absolutePath,
-                isVideo = bundle.isVideo,
-                thumbnailPath = bundle.thumbnailFile?.absolutePath,
-                durationMs = bundle.durationMs
-            )
-        )
-
-        if (segments.isNotEmpty()) {
-            saveSubtitlesAndAnalyzeWords(videoId, segments)
-        }
-        return videoId
-    }
-
-    suspend fun saveSubtitlesAndAnalyzeWords(videoId: Long, segments: List<TranscriptSegment>) {
-        val subtitleEntities = segments.mapIndexed { idx, seg ->
-            SubtitleLineEntity(
-                videoId = videoId,
-                indexInVideo = idx,
-                startMs = seg.startMs,
-                endMs = seg.endMs,
-                textEn = seg.textEn,
-                textZh = seg.textZh
-            )
-        }
-        db.subtitleDao().deleteForVideo(videoId)
-        db.subtitleDao().insertAll(subtitleEntities)
-
-        val analyzed = TextAnalyzer.analyzeSentences(segments.map { it.textEn })
-        val wordsToInsert = analyzed.map {
-            WordEntity(
-                lemma = it.lemma,
-                sampleSentence = it.firstContextSentence,
-                status = WordStatus.NEW
-            )
-        }
-        db.wordDao().insertAllIgnore(wordsToInsert)
-
-        val videoWords = analyzed.map {
-            VideoWordEntity(
-                videoId = videoId,
-                lemma = it.lemma,
-                frequency = it.frequency,
-                firstContextSentence = it.firstContextSentence
-            )
-        }
-        db.wordDao().deleteVideoWords(videoId)
-        db.wordDao().insertVideoWords(videoWords)
-    }
-
-    suspend fun translateVideoSubtitles(videoId: Long): Result<Int> = runCatching {
-        val settings = prefs.getSettings()
+    internal suspend fun translateMissing(videoId: Long, settings: AppSettings): Int {
         val subs = db.subtitleDao().getSubtitles(videoId)
         require(subs.isNotEmpty()) { "该视频暂无英文字幕" }
-        val translations = llm.translateSubtitlesBatch(settings, subs.map { it.textEn }).getOrThrow()
-        subs.forEachIndexed { idx, line ->
-            val zh = translations.getOrNull(idx).orEmpty()
-            if (zh.isNotBlank()) {
-                db.subtitleDao().updateTranslation(line.id, zh)
+        val pending = subs.filter { it.textZh.isBlank() }
+        for (batch in pending.chunked(32)) {
+            val translations = llm.translateSubtitlesBatch(settings, batch.map { SubtitleRequest(it.id, it.textEn) })
+            db.withTransaction {
+                batch.forEach { db.subtitleDao().updateTranslation(it.id, translations.getValue(it.id)) }
             }
         }
-        subs.size
+        return pending.size
     }
 
-    suspend fun transcribeExistingVideo(videoId: Long): Result<Int> = runCatching {
-        val video = db.videoDao().getVideo(videoId) ?: throw IllegalStateException("未找到视频")
-        val file = File(video.mediaPath)
-        require(file.exists()) { "本地媒体文件不存在" }
-        val settings = prefs.getSettings()
-        val segments = llm.transcribeAudio(settings, file).getOrThrow()
-        require(segments.isNotEmpty()) { "未能识别到语音内容" }
+    private suspend fun editableVideo(videoId: Long): VideoEntity {
+        val video = db.videoDao().getVideo(videoId) ?: error("未找到视频")
+        check(video.importStage == ImportStage.READY || video.importStage == ImportStage.PARTIAL) {
+            "后台正在处理该视频，请稍后重试"
+        }
+        return video
+    }
+
+    suspend fun translateVideoSubtitles(videoId: Long): Result<Int> = resultOf {
+        editableVideo(videoId)
+        translateMissing(videoId, prefs.getSettings()).also {
+            db.videoDao().completePartial(videoId)
+        }
+    }
+
+    suspend fun transcribeExistingVideo(videoId: Long): Result<Int> = resultOf {
+        val video = editableVideo(videoId)
+        val segments = transcriber.transcribeAudio(prefs.getSettings(), File(video.mediaPath))
         saveSubtitlesAndAnalyzeWords(videoId, segments)
+        db.videoDao().completePartial(videoId)
         segments.size
     }
 
-    suspend fun ensureWordExplanation(
-        lemma: String,
-        contextSentence: String = "",
-        forceRegenerate: Boolean = false
-    ): Result<WordEntity> = runCatching {
-        val normalized = lemma.lowercase().trim()
-        val existing = db.wordDao().getWord(normalized)
-        if (!forceRegenerate && existing != null && existing.hasAiExplanation) {
-            return@runCatching existing
+    private fun normalized(lemmas: List<String>) =
+        lemmas.map { it.lowercase().trim() }.filter { it.isNotBlank() }.distinct()
+
+    // Single and batch requests take the same locks in a fixed order. Recheck Room
+    // after waiting so overlapping callers reuse completed explanations.
+    private val wordLocks = Array(128) { Mutex() }
+
+    private suspend fun explainBatch(
+        lemmas: List<String>, contexts: Map<String, String>, force: Boolean = false
+    ): Int {
+        val locks = lemmas.map { it.hashCode() and 127 }.distinct().sorted().map { wordLocks[it] }
+        var acquired = 0
+        try {
+            for (lock in locks) {
+                lock.lock()
+                acquired++
+            }
+            val requests = lemmas.mapNotNull { lemma ->
+                val word = db.wordDao().getWord(lemma)
+                if (!force && word?.hasAiExplanation == true) null
+                else WordRequest(lemma, lemma, contexts[lemma].orEmpty().ifBlank { word?.sampleSentence.orEmpty() })
+            }
+            if (requests.isEmpty()) return 0
+            val results = llm.explainWordsBatch(prefs.getSettings(), requests)
+            db.withTransaction {
+                requests.forEach { request ->
+                    val dto = results.getValue(request.id)
+                    db.wordDao().insertIgnore(WordEntity(lemma = request.lemma, sampleSentence = request.context))
+                    db.wordDao().updateWordExplanation(request.lemma, dto.phonetic, dto.shortDefEn,
+                        dto.vocabStyleBlurbEn, dto.usageNotesEn, dto.meaningZh, dto.partOfSpeech,
+                        dto.aiSampleSentence, System.currentTimeMillis())
+                }
+            }
+            return requests.size
+        } finally {
+            for (i in acquired - 1 downTo 0) locks[i].unlock()
         }
+    }
 
+    suspend fun ensureWordExplanation(
+        lemma: String, contextSentence: String = "", forceRegenerate: Boolean = false
+    ): Result<WordEntity> = resultOf {
+        val key = lemma.lowercase().trim()
+        require(key.isNotBlank())
+        explainBatch(listOf(key), mapOf(key to contextSentence), forceRegenerate)
+        checkNotNull(db.wordDao().getWord(key))
+    }
+
+    suspend fun generateBatchExplanations(
+        lemmas: List<String>, contextMap: Map<String, String> = emptyMap(),
+        onProgress: (BatchExplainProgress) -> Unit = {}
+    ): Result<Int> = resultOf {
+        val keys = normalized(lemmas)
+        val contexts = contextMap.mapKeys { it.key.trim().lowercase() }
+        var completed = 0
+        var generated = 0
+        onProgress(BatchExplainProgress(0, keys.size))
+        for (batch in keys.chunked(12)) {
+            currentCoroutineContext().ensureActive()
+            try {
+                generated += explainBatch(batch, contexts)
+            } catch (e: AiError) {
+                onProgress(BatchExplainProgress(completed, keys.size, completed - generated, error = e))
+                throw e
+            }
+            completed += batch.size
+            onProgress(BatchExplainProgress(completed, keys.size, completed - generated))
+        }
+        generated
+    }
+
+    private fun WordEntity.readAloudText() = vocabStyleBlurbEn.ifBlank { shortDefEn }.ifBlank { lemma }
+
+    suspend fun speakExample(text: String) {
+        val ticket = tts.beginPlayback()
         val settings = prefs.getSettings()
-        val dto = llm.generateVocabExplanation(
-            settings = settings,
-            word = normalized,
-            contextSentence = contextSentence.ifBlank { existing?.sampleSentence.orEmpty() }
-        ).getOrThrow()
+        tts.speak(text, settings.edgeVoice, settings.edgeRate, "example", ticket)
+    }
 
-        val updated = (existing ?: WordEntity(lemma = normalized)).copy(
-            phonetic = dto.phonetic,
-            shortDefEn = dto.shortDefEn,
-            vocabStyleBlurbEn = dto.vocabStyleBlurbEn,
-            usageNotesEn = dto.usageNotesEn,
-            meaningZh = dto.meaningZh,
-            sampleSentence = dto.sampleSentence.ifBlank { contextSentence.ifBlank { existing?.sampleSentence.orEmpty() } },
-            updatedAt = System.currentTimeMillis()
-        )
-        db.wordDao().upsert(updated)
-        updated
+    suspend fun downloadOfflineStudyPack(
+        lemmas: List<String>, contextMap: Map<String, String> = emptyMap(),
+        includeExplanationAudio: Boolean = true, onProgress: (BatchExplainProgress) -> Unit = {}
+    ): Result<Int> = resultOf {
+        val keys = normalized(lemmas)
+        val definitions = generateBatchExplanations(keys, contextMap, onProgress)
+        var readings = 0
+        val settings = prefs.getSettings()
+        for ((i, lemma) in keys.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val word = checkNotNull(db.wordDao().getWord(lemma))
+            suspend fun save(text: String, prefix: String) =
+                checkNotNull(tts.preCache(text, settings.edgeVoice, settings.edgeRate, prefix)) {
+                    "语音下载失败，已缓存的内容可复用"
+                }
+            db.wordDao().updateWordAudio(lemma, save(lemma, "word_$lemma"))
+            onProgress(BatchExplainProgress(i + 1, keys.size, stage = "发音"))
+            if (includeExplanationAudio) {
+                if (word.shortDefEn.isNotBlank()) save(word.shortDefEn, "short_$lemma")
+                if (word.hasAiExplanation) {
+                    val path = save(word.readAloudText(), "exp_$lemma")
+                    db.wordDao().updateExplanationAudio(lemma, path)
+                    readings++
+                }
+                val example = word.aiSampleSentence.ifBlank { word.sampleSentence }
+                if (example.isNotBlank()) save(example, "example")
+                onProgress(BatchExplainProgress(readings, keys.size, stage = "朗读"))
+            }
+        }
+        definitions.exceptionOrNull()?.let { error ->
+            throw IllegalStateException("可用语音已下载。词解未完成，${error.message}", error)
+        }
+        keys.size
+    }
+
+    suspend fun clearSpeechCache() {
+        tts.clearCache()
+        db.wordDao().clearAudioPaths()
     }
 
     suspend fun speakWord(lemma: String) {
+        val ticket = tts.beginPlayback()
         val settings = prefs.getSettings()
-        val path = tts.speak(
-            text = lemma,
-            voice = settings.edgeVoice,
-            rate = settings.edgeRate,
-            cacheKeyPrefix = "word_${lemma.lowercase()}"
-        )
-        if (path != null) {
-            db.wordDao().updateWordAudio(lemma.lowercase(), path)
+        val key = lemma.trim().lowercase()
+        tts.speak(key, settings.edgeVoice, settings.edgeRate, "word_$key", ticket)?.let {
+            db.wordDao().updateWordAudio(key, it)
         }
     }
 
     suspend fun speakExplanation(word: WordEntity) {
+        val ticket = tts.beginPlayback()
         val settings = prefs.getSettings()
-        val textToRead = buildString {
-            append(word.lemma)
-            append(". ")
-            if (word.shortDefEn.isNotBlank()) {
-                append(word.shortDefEn)
-                append(" ")
-            }
-            if (word.vocabStyleBlurbEn.isNotBlank()) {
-                append(word.vocabStyleBlurbEn)
-            }
-        }.trim()
-        val path = tts.speak(
-            text = textToRead,
-            voice = settings.edgeVoice,
-            rate = settings.edgeRate,
-            cacheKeyPrefix = "exp_${word.lemma.lowercase()}"
-        )
-        if (path != null) {
-            db.wordDao().updateExplanationAudio(word.lemma.lowercase(), path)
+        tts.speak(word.readAloudText(), settings.edgeVoice, settings.edgeRate, "exp_${word.lemma}", ticket)?.let {
+            db.wordDao().updateExplanationAudio(word.lemma, it)
         }
     }
 
-    suspend fun setWordStatus(lemma: String, status: Int) {
-        val normalized = lemma.lowercase().trim()
-        db.wordDao().insertIgnore(WordEntity(lemma = normalized, status = status))
-        db.wordDao().updateStatus(normalized, status)
+    suspend fun setWordStatus(lemma: String, status: Int) = setWordStatuses(listOf(lemma), status)
+
+    suspend fun setWordStatuses(lemmas: List<String>, status: Int) {
+        require(status in WordStatus.NEW..WordStatus.KNOWN)
+        val keys = normalized(lemmas)
+        db.withTransaction {
+            db.wordDao().insertAllIgnore(keys.map { WordEntity(lemma = it) })
+            val now = System.currentTimeMillis()
+            keys.chunked(900).forEach { db.wordDao().updateStatuses(it, status, now) }
+        }
     }
 
     suspend fun createGroup(name: String, description: String = ""): Long {
@@ -290,30 +336,18 @@ class OsmechoRepository(
         db.wordGroupDao().deleteGroup(existing)
     }
 
-    suspend fun addWordsToGroup(groupId: Long, lemmas: List<String>) {
-        val normalized = lemmas.map { it.lowercase().trim() }.filter { it.isNotBlank() }
-        db.wordDao().insertAllIgnore(normalized.map { WordEntity(lemma = it, status = WordStatus.LEARNING) })
-        db.wordGroupDao().addWordsToGroup(
-            normalized.map { GroupWordCrossRef(groupId = groupId, lemma = it) }
-        )
-        // Promote NEW words to LEARNING when user adds them to a study list
-        for (l in normalized) {
-            val w = db.wordDao().getWord(l)
-            if (w != null && w.status == WordStatus.NEW) {
-                db.wordDao().updateStatus(l, WordStatus.LEARNING)
-            }
-        }
+    suspend fun addWordsToGroup(groupId: Long, lemmas: List<String>) = db.withTransaction {
+        val keys = normalized(lemmas)
+        db.wordDao().insertAllIgnore(keys.map { WordEntity(lemma = it, status = WordStatus.LEARNING) })
+        db.wordGroupDao().addWordsToGroup(keys.map { GroupWordCrossRef(groupId = groupId, lemma = it) })
+        keys.chunked(900).forEach { db.wordDao().promoteNew(it, System.currentTimeMillis()) }
     }
 
     suspend fun removeWordFromGroup(groupId: Long, lemma: String) {
         db.wordGroupDao().removeWordFromGroup(groupId, lemma.lowercase())
     }
 
-    suspend fun deleteVideo(videoId: Long) {
-        val video = db.videoDao().getVideo(videoId) ?: return
-        ingestion.deleteMediaBundle(video.mediaPath)
-        db.videoDao().deleteVideo(video)
-    }
+    suspend fun deleteVideo(videoId: Long) = imports.delete(videoId)
 
     suspend fun updatePlaybackPosition(videoId: Long, posMs: Long) {
         db.videoDao().updatePlaybackPosition(videoId, posMs)
@@ -324,29 +358,54 @@ class OsmechoRepository(
     }
 
     suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
-        val payload = BackupPayload(
-            words = db.wordDao().getAllWords(),
-            groups = db.wordGroupDao().getAllGroups(),
-            crossRefs = db.wordGroupDao().getAllCrossRefs()
-        )
+        val payload = db.withTransaction {
+            BackupPayload(
+                version = 2,
+                words = db.wordDao().getAllWords().map { it.copy(wordAudioPath = null, explanationAudioPath = null) },
+                groups = db.wordGroupDao().getAllGroups(),
+                crossRefs = db.wordGroupDao().getAllCrossRefs()
+            )
+        }
         backupJson.encodeToString(BackupPayload.serializer(), payload)
     }
 
     suspend fun importBackupJson(jsonText: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        resultOf {
             val payload = backupJson.decodeFromString(BackupPayload.serializer(), jsonText)
-            payload.words.forEach { db.wordDao().upsert(it) }
-            val oldToNewGroupId = mutableMapOf<Long, Long>()
-            for (g in payload.groups) {
-                val newId = db.wordGroupDao().insertGroup(g.copy(id = 0))
-                oldToNewGroupId[g.id] = newId
+            require(payload.version in 1..2) { "不支持的备份版本" }
+            val words = payload.words.map {
+                require(it.lemma.isNotBlank() && it.status in WordStatus.NEW..WordStatus.KNOWN)
+                it.copy(wordAudioPath = tts.validCachePath(it.wordAudioPath),
+                    explanationAudioPath = tts.validCachePath(it.explanationAudioPath))
             }
-            val refs = payload.crossRefs.mapNotNull { ref ->
-                val newGid = oldToNewGroupId[ref.groupId] ?: return@mapNotNull null
-                GroupWordCrossRef(groupId = newGid, lemma = ref.lemma, addedAt = ref.addedAt)
+            db.withTransaction {
+                val dao = db.wordGroupDao()
+                val byName = dao.getAllGroups().associateByTo(mutableMapOf()) { it.name.trim() }
+                for (word in words) {
+                    val existing = db.wordDao().getWord(word.lemma)
+                    if (existing == null || word.updatedAt >= existing.updatedAt) {
+                        db.wordDao().upsert(word.copy(
+                            wordAudioPath = word.wordAudioPath ?: tts.validCachePath(existing?.wordAudioPath),
+                            explanationAudioPath = word.explanationAudioPath ?:
+                                existing?.takeIf { it.readAloudText() == word.readAloudText() }
+                                    ?.let { tts.validCachePath(it.explanationAudioPath) }
+                        ))
+                    }
+                }
+                val ids = mutableMapOf<Long, Long>()
+                for (group in payload.groups) {
+                    val name = group.name.trim()
+                    val target = byName.getOrPut(name) {
+                        val newGroup = group.copy(id = 0, name = name)
+                        newGroup.copy(id = dao.insertGroup(newGroup))
+                    }
+                    ids[group.id] = target.id
+                }
+                dao.addWordsToGroup(payload.crossRefs.map { ref ->
+                    ref.copy(groupId = ids[ref.groupId] ?: error("备份包含无效分组引用"))
+                })
+                "已合并 ${words.size} 个单词与 ${ids.values.distinct().size} 个词单分组"
             }
-            db.wordGroupDao().addWordsToGroup(refs)
-            "已恢复 ${payload.words.size} 个单词与 ${payload.groups.size} 个词单分组"
         }
     }
 }

@@ -1,6 +1,10 @@
 package com.boolzzz.osmecho.ui.screens
 
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material3.FilterChip
+import androidx.compose.ui.graphics.Color
+import com.boolzzz.osmecho.ui.components.ActionStrip
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -53,6 +57,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -65,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.boolzzz.osmecho.data.db.VideoWithStats
+import com.boolzzz.osmecho.data.db.ImportStage
 import com.boolzzz.osmecho.data.prefs.AppSettings
 import com.boolzzz.osmecho.data.repo.OsmechoRepository
 import kotlinx.coroutines.launch
@@ -83,6 +89,23 @@ fun LibraryScreen(
     val videos by repository.videosFlow.collectAsState(initial = emptyList())
     val settings by repository.prefs.settingsFlow.collectAsState(initial = AppSettings())
 
+    val recentId by repository.prefs.recentVideoId.collectAsState(null)
+    val recent = videos.firstOrNull { it.id == recentId && it.mediaPath.isNotBlank() }
+        ?: videos.firstOrNull { it.playCount > 0 && it.mediaPath.isNotBlank() }
+    var search by rememberSaveable { mutableStateOf("") }
+    var filter by rememberSaveable { mutableStateOf(0) }
+    val filtered = remember(videos, filter, search) {
+        videos.filter { v ->
+            val started = v.playCount > 0 || v.lastPlayedPositionMs > 0
+            (v.title.contains(search.trim(), true) || v.sourcePlatform.contains(search.trim(), true)) &&
+                when (filter) {
+                    1 -> started
+                    2 -> !started && v.mediaPath.isNotBlank()
+                    3 -> v.importStage != ImportStage.READY
+                    else -> true
+                }
+        }
+    }
     var showImportDialog by remember { mutableStateOf(false) }
     var urlInput by remember { mutableStateOf("") }
     var saveAsVideo by remember(settings.defaultSaveVideo) { mutableStateOf(settings.defaultSaveVideo) }
@@ -133,7 +156,7 @@ fun LibraryScreen(
                     Column {
                         Text("Osmecho", fontWeight = FontWeight.Bold)
                         Text(
-                            "可理解性输入语料库",
+                            "语料库  ·  ${videos.size} 段",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -256,14 +279,30 @@ fun LibraryScreen(
                 }
             } else {
                 LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
+                    contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 92.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(videos, key = { it.id }) { item ->
+                    if (recent != null && search.isBlank() && filter == 0) item(key = "resume") {
+                        ContinueCard(recent) { onOpenPlayer(recent.id) }
+                    }
+                    item(key = "search") {
+                        OutlinedTextField(search, { search = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(18.dp), placeholder = { Text("搜索标题或来源") })
+                    }
+                    item(key = "filters") {
+                        ActionStrip {
+                            listOf("全部", "学习中", "未开始", "待处理").forEachIndexed { i, title ->
+                                FilterChip(filter == i, { filter = i }, label = { Text(title) })
+                            }
+                        }
+                    }
+                    if (filtered.isEmpty()) item { Text("没有匹配的语料", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    items(filtered, key = { it.id }) { item ->
                         VideoLibraryCard(
                             video = item,
                             onPreStudyVocab = { onOpenVocab(item.id) },
                             onStartListening = { onOpenPlayer(item.id) },
+                            onRetry = { scope.launch { repository.retryImport(item.id) } },
                             onDelete = { videoToDelete = item }
                         )
                     }
@@ -402,16 +441,19 @@ private fun VideoLibraryCard(
     video: VideoWithStats,
     onPreStudyVocab: () -> Unit,
     onStartListening: () -> Unit,
+    onRetry: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val comprehensionRatio = if (video.totalWords > 0) {
-        video.knownWords.toFloat() / video.totalWords.toFloat()
+    val comprehensionRatio = if (video.totalOccurrences > 0) {
+        video.knownOccurrences.toFloat() / video.totalOccurrences.toFloat()
     } else 0f
     val newWordsCount = (video.totalWords - video.knownWords - video.learningWords).coerceAtLeast(0)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -475,15 +517,31 @@ private fun VideoLibraryCard(
                 }
             }
 
+            if (video.importStage != ImportStage.READY && video.mediaPath.isNotBlank()) {
+                Text("可播放  ·  ${video.importMessage.ifBlank { "正在准备字幕" }}",
+                    color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+            } else if (video.importMessage.isNotBlank()) {
+                Text(video.importMessage, style = MaterialTheme.typography.bodySmall)
+            }
+            if (video.importStage in setOf(ImportStage.PARTIAL, ImportStage.FAILED)) {
+                TextButton(onClick = onRetry) { Text("重试导入") }
+            }
             // LingQ Comprehensible Input Progress Bar
             if (video.totalWords > 0) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val level = when {
+                        comprehensionRatio >= .96f -> "适合泛听"
+                        comprehensionRatio >= .90f -> "适合精听"
+                        else -> "建议先扫词"
+                    }
+                    Text("$level  ·  已掌握 ${video.knownOccurrences} / ${video.totalOccurrences} 词次",
+                        style = MaterialTheme.typography.bodyMedium)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "可理解度 ${(comprehensionRatio * 100).toInt()}%（已掌握 ${video.knownWords}/${video.totalWords} 词）",
+                            text = "词汇覆盖率 ${(comprehensionRatio * 100).toInt()}%",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -501,7 +559,7 @@ private fun VideoLibraryCard(
                             .clip(RoundedCornerShape(3.dp))
                     )
                 }
-            } else {
+            } else if (video.importStage == ImportStage.READY) {
                 Text(
                     text = "暂无字幕词频（进入播放器可一键 AI 语音转字幕）",
                     style = MaterialTheme.typography.labelSmall,
@@ -514,14 +572,16 @@ private fun VideoLibraryCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 FilledTonalButton(
+                    enabled = video.totalWords > 0,
                     onClick = onPreStudyVocab,
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.Book, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("先扫高频词")
+                    Text("预习词表")
                 }
                 Button(
+                    enabled = video.mediaPath.isNotBlank(),
                     onClick = onStartListening,
                     modifier = Modifier.weight(1f)
                 ) {
@@ -542,4 +602,28 @@ fun formatDuration(ms: Long): String {
     val seconds = totalSec % 60
     return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, seconds)
     else "%02d:%02d".format(minutes, seconds)
+}
+
+@Composable
+private fun ContinueCard(video: VideoWithStats, open: () -> Unit) {
+    val ratio = (video.lastPlayedPositionMs.toFloat() / video.durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val remaining = (video.durationMs - video.lastPlayedPositionMs).coerceAtLeast(0)
+    Card(shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF075B56), contentColor = Color.White)) {
+        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Headphones, null, Modifier.size(18.dp))
+                Text("   继续精听   /   ${video.sourcePlatform}", style = MaterialTheme.typography.labelLarge)
+            }
+            Text(video.title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth(),
+                color = Color(0xFF99EDDA), trackColor = Color.White.copy(alpha = .22f))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(if (video.durationMs == 0L) formatDuration(video.lastPlayedPositionMs)
+                    else "剩余 ${formatDuration(remaining)}", style = MaterialTheme.typography.bodyMedium)
+                FilledTonalButton(open) { Text(if (ratio == 1f) "重新播放" else "继续播放") }
+            }
+        }
+    }
 }

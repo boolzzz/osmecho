@@ -6,6 +6,32 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
+val signingKeys = listOf("OSMECHO_KEYSTORE_PATH", "OSMECHO_STORE_PASSWORD",
+    "OSMECHO_KEY_ALIAS", "OSMECHO_KEY_PASSWORD")
+val missingSigningKeys = signingKeys.filter { System.getenv(it).isNullOrBlank() }
+val releaseStore = System.getenv("OSMECHO_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let { file(it) }
+
+fun validateReleaseCredentials() {
+    if (missingSigningKeys.isNotEmpty()) {
+        throw GradleException("Release 签名缺少环境变量 ${missingSigningKeys.joinToString()}")
+    }
+    if (releaseStore?.isFile != true) throw GradleException("OSMECHO_KEYSTORE_PATH 必须指向正式签名文件")
+}
+
+if (gradle.startParameter.taskNames.any { it.substringAfterLast(':') in setOf("assembleRelease", "bundleRelease") }) {
+    validateReleaseCredentials()
+}
+// Also guard indirect invocations such as "assemble" or "build".
+val checkReleaseSigning by tasks.registering {
+    doLast { validateReleaseCredentials() }
+}
+tasks.matching { it.name in setOf("preReleaseBuild", "validateSigningRelease", "assembleRelease", "bundleRelease") }
+    .configureEach { dependsOn(checkReleaseSigning) }
+
 android {
     namespace = "com.boolzzz.osmecho"
     compileSdk = 35
@@ -14,8 +40,8 @@ android {
         applicationId = "com.boolzzz.osmecho"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -28,13 +54,10 @@ android {
 
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("OSMECHO_KEYSTORE_PATH")
-            if (!ksPath.isNullOrBlank()) {
-                storeFile = file(ksPath)
-                storePassword = System.getenv("OSMECHO_STORE_PASSWORD") ?: "osmecho_release_2026"
-                keyAlias = System.getenv("OSMECHO_KEY_ALIAS") ?: "osmecho"
-                keyPassword = System.getenv("OSMECHO_KEY_PASSWORD") ?: "osmecho_release_2026"
-            }
+            storeFile = releaseStore
+            storePassword = System.getenv("OSMECHO_STORE_PASSWORD")
+            keyAlias = System.getenv("OSMECHO_KEY_ALIAS")
+            keyPassword = System.getenv("OSMECHO_KEY_PASSWORD")
             enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
@@ -48,11 +71,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = if (!System.getenv("OSMECHO_KEYSTORE_PATH").isNullOrBlank()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.getByName("release")
         }
         debug {
             isMinifyEnabled = false

@@ -1,15 +1,25 @@
 package com.boolzzz.osmecho.data.prefs
 
 import android.content.Context
+import androidx.datastore.core.DataMigration
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 
-private val Context.dataStore by preferencesDataStore(name = "osmecho_settings")
+private val Context.dataStore by preferencesDataStore(
+    name = "osmecho_settings",
+    produceMigrations = { listOf(AppPreferences.Upgrade) }
+)
+
+enum class SubtitleMode { BILINGUAL, ENGLISH_ONLY, BLIND }
 
 enum class LlmProvider(
     val displayName: String,
@@ -20,8 +30,13 @@ enum class LlmProvider(
     GEMINI(
         displayName = "Gemini (Google AI Studio)",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
-        defaultModel = "gemini-2.5-flash",
-        suggestedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash")
+        defaultModel = "gemini-3.5-flash-lite",
+        suggestedModels = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-4-hydrogen",
+            "gemini-4-neon"
+        )
     ),
     OPENAI(
         displayName = "OpenAI (GPT)",
@@ -39,7 +54,7 @@ enum class LlmProvider(
         displayName = "DeepSeek",
         defaultBaseUrl = "https://api.deepseek.com/v1",
         defaultModel = "deepseek-chat",
-        suggestedModels = listOf("deepseek-chat", "deepseek-reasoner")
+        suggestedModels = listOf("deepseek-chat", "deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner")
     ),
     CUSTOM(
         displayName = "自定义 OpenAI 兼容接口",
@@ -84,8 +99,17 @@ data class AppSettings(
     val edgeVoice: String = EDGE_VOICE_OPTIONS.first().id,
     val edgeRate: String = "+0%",
     val defaultSaveVideo: Boolean = true,
-    val autoTranslateOnImport: Boolean = true
+    val autoTranslateOnImport: Boolean = true,
+    val pauseOnWordTap: Boolean = true,
+    val resumeAfterWordSheet: Boolean = true,
+    val defaultSubtitleMode: SubtitleMode = SubtitleMode.BILINGUAL,
+    val cachedModels: Map<LlmProvider, List<String>> = emptyMap()
 ) {
+    override fun toString() = "AppSettings(provider=$activeProvider, asr=$asrProvider)"
+
+    fun availableModels(provider: LlmProvider = activeProvider): List<String> =
+        cachedModels[provider].orEmpty().ifEmpty { provider.suggestedModels }
+
     fun currentApiKey(): String = when (activeProvider) {
         LlmProvider.GEMINI -> geminiApiKey.trim()
         LlmProvider.OPENAI -> openaiApiKey.trim()
@@ -128,54 +152,122 @@ class AppPreferences(private val context: Context) {
         val EDGE_RATE = stringPreferencesKey("edge_rate")
         val DEFAULT_SAVE_VIDEO = booleanPreferencesKey("default_save_video")
         val AUTO_TRANSLATE = booleanPreferencesKey("auto_translate")
+        val PAUSE = booleanPreferencesKey("pause_on_word_tap")
+        val RESUME = booleanPreferencesKey("resume_after_word_sheet")
+        val MODE = stringPreferencesKey("default_subtitle_mode")
+        val secrets = listOf(GEMINI_KEY, OPENAI_KEY, GROK_KEY, DEEPSEEK_KEY, CUSTOM_KEY, GROQ_KEY)
+        fun models(provider: LlmProvider) = stringSetPreferencesKey("models_$provider")
     }
 
-    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { p ->
-        AppSettings(
+    internal object Upgrade : DataMigration<Preferences> {
+        override suspend fun shouldMigrate(currentData: Preferences): Boolean =
+            currentData[Keys.GEMINI_MODEL] == "gemini-2.5-flash" || Keys.secrets.any { key ->
+                currentData[key]?.let { it.isNotEmpty() && !SecretCipher.isEncrypted(it) } == true
+            }
+
+        override suspend fun migrate(currentData: Preferences): Preferences =
+            currentData.toMutablePreferences().apply {
+                for (key in Keys.secrets) {
+                    val raw = this[key] ?: continue
+                    if (!SecretCipher.isEncrypted(raw)) this[key] = SecretCipher.encrypt(key.name, raw)
+                }
+                if (this[Keys.GEMINI_MODEL] == "gemini-2.5-flash") {
+                    this[Keys.GEMINI_MODEL] = LlmProvider.GEMINI.defaultModel
+                }
+            }
+
+        override suspend fun cleanUp() = Unit
+    }
+
+    // An invalidated key must not make other settings inaccessible. Preserve unreadable
+    // ciphertext on unrelated edits so that a temporary Keystore failure is recoverable.
+    private fun Preferences.secret(key: Preferences.Key<String>) =
+        runCatching { SecretCipher.decrypt(key.name, this[key].orEmpty()) }.getOrDefault("")
+
+    private fun decode(p: Preferences) = AppSettings(
             activeProvider = p[Keys.ACTIVE_PROVIDER]?.let {
                 runCatching { LlmProvider.valueOf(it) }.getOrNull()
             } ?: LlmProvider.GEMINI,
-            geminiApiKey = p[Keys.GEMINI_KEY].orEmpty(),
+            geminiApiKey = p.secret(Keys.GEMINI_KEY),
             geminiModel = p[Keys.GEMINI_MODEL] ?: LlmProvider.GEMINI.defaultModel,
-            openaiApiKey = p[Keys.OPENAI_KEY].orEmpty(),
+            openaiApiKey = p.secret(Keys.OPENAI_KEY),
             openaiModel = p[Keys.OPENAI_MODEL] ?: LlmProvider.OPENAI.defaultModel,
-            grokApiKey = p[Keys.GROK_KEY].orEmpty(),
+            grokApiKey = p.secret(Keys.GROK_KEY),
             grokModel = p[Keys.GROK_MODEL] ?: LlmProvider.GROK.defaultModel,
-            deepseekApiKey = p[Keys.DEEPSEEK_KEY].orEmpty(),
+            deepseekApiKey = p.secret(Keys.DEEPSEEK_KEY),
             deepseekModel = p[Keys.DEEPSEEK_MODEL] ?: LlmProvider.DEEPSEEK.defaultModel,
             customBaseUrl = p[Keys.CUSTOM_BASE_URL] ?: LlmProvider.CUSTOM.defaultBaseUrl,
-            customApiKey = p[Keys.CUSTOM_KEY].orEmpty(),
+            customApiKey = p.secret(Keys.CUSTOM_KEY),
             customModel = p[Keys.CUSTOM_MODEL] ?: LlmProvider.CUSTOM.defaultModel,
             asrProvider = p[Keys.ASR_PROVIDER]?.let {
                 runCatching { AsrProvider.valueOf(it) }.getOrNull()
             } ?: AsrProvider.GEMINI_AUDIO,
-            groqApiKey = p[Keys.GROQ_KEY].orEmpty(),
+            groqApiKey = p.secret(Keys.GROQ_KEY),
             edgeVoice = p[Keys.EDGE_VOICE] ?: EDGE_VOICE_OPTIONS.first().id,
             edgeRate = p[Keys.EDGE_RATE] ?: "+0%",
             defaultSaveVideo = p[Keys.DEFAULT_SAVE_VIDEO] ?: true,
-            autoTranslateOnImport = p[Keys.AUTO_TRANSLATE] ?: true
+            autoTranslateOnImport = p[Keys.AUTO_TRANSLATE] ?: true,
+            pauseOnWordTap = p[Keys.PAUSE] ?: true,
+            resumeAfterWordSheet = p[Keys.RESUME] ?: true,
+            defaultSubtitleMode = SubtitleMode.entries.find { it.name == p[Keys.MODE] } ?: SubtitleMode.BILINGUAL,
+            cachedModels = LlmProvider.entries.associateWith { p[Keys.models(it)].orEmpty().sorted() }
         )
+
+    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map(::decode).flowOn(Dispatchers.IO)
+
+    suspend fun cacheModels(settings: AppSettings, ids: List<String>) {
+        context.dataStore.edit { p ->
+            val provider = settings.activeProvider
+            if (provider != LlmProvider.CUSTOM || decode(p).currentCustomUrl() == settings.currentCustomUrl()) {
+                p[Keys.models(provider)] = ids.filter { it.isNotBlank() }.toSet()
+            }
+        }
+    }
+
+    private fun AppSettings.currentCustomUrl() = customBaseUrl.trim().trimEnd('/')
+
+    private val recentVideo = androidx.datastore.preferences.core.longPreferencesKey("last_video")
+    val recentVideoId = context.dataStore.data.map { it[recentVideo] }
+    suspend fun recordVideo(id: Long) {
+        context.dataStore.edit { it[recentVideo] = id }
     }
 
     suspend fun getSettings(): AppSettings = settingsFlow.first()
 
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(getSettings())
         context.dataStore.edit { p ->
+            val current = decode(p)
+            val updated = transform(current)
+            if (current.currentCustomUrl() != updated.currentCustomUrl()) p.remove(Keys.models(LlmProvider.CUSTOM))
+            p[Keys.PAUSE] = updated.pauseOnWordTap
+            p[Keys.RESUME] = updated.resumeAfterWordSheet
+            p[Keys.MODE] = updated.defaultSubtitleMode.name
             p[Keys.ACTIVE_PROVIDER] = updated.activeProvider.name
-            p[Keys.GEMINI_KEY] = updated.geminiApiKey
+            if (current.geminiApiKey != updated.geminiApiKey) {
+                p[Keys.GEMINI_KEY] = SecretCipher.encrypt(Keys.GEMINI_KEY.name, updated.geminiApiKey)
+            }
             p[Keys.GEMINI_MODEL] = updated.geminiModel
-            p[Keys.OPENAI_KEY] = updated.openaiApiKey
+            if (current.openaiApiKey != updated.openaiApiKey) {
+                p[Keys.OPENAI_KEY] = SecretCipher.encrypt(Keys.OPENAI_KEY.name, updated.openaiApiKey)
+            }
             p[Keys.OPENAI_MODEL] = updated.openaiModel
-            p[Keys.GROK_KEY] = updated.grokApiKey
+            if (current.grokApiKey != updated.grokApiKey) {
+                p[Keys.GROK_KEY] = SecretCipher.encrypt(Keys.GROK_KEY.name, updated.grokApiKey)
+            }
             p[Keys.GROK_MODEL] = updated.grokModel
-            p[Keys.DEEPSEEK_KEY] = updated.deepseekApiKey
+            if (current.deepseekApiKey != updated.deepseekApiKey) {
+                p[Keys.DEEPSEEK_KEY] = SecretCipher.encrypt(Keys.DEEPSEEK_KEY.name, updated.deepseekApiKey)
+            }
             p[Keys.DEEPSEEK_MODEL] = updated.deepseekModel
             p[Keys.CUSTOM_BASE_URL] = updated.customBaseUrl
-            p[Keys.CUSTOM_KEY] = updated.customApiKey
+            if (current.customApiKey != updated.customApiKey) {
+                p[Keys.CUSTOM_KEY] = SecretCipher.encrypt(Keys.CUSTOM_KEY.name, updated.customApiKey)
+            }
             p[Keys.CUSTOM_MODEL] = updated.customModel
             p[Keys.ASR_PROVIDER] = updated.asrProvider.name
-            p[Keys.GROQ_KEY] = updated.groqApiKey
+            if (current.groqApiKey != updated.groqApiKey) {
+                p[Keys.GROQ_KEY] = SecretCipher.encrypt(Keys.GROQ_KEY.name, updated.groqApiKey)
+            }
             p[Keys.EDGE_VOICE] = updated.edgeVoice
             p[Keys.EDGE_RATE] = updated.edgeRate
             p[Keys.DEFAULT_SAVE_VIDEO] = updated.defaultSaveVideo

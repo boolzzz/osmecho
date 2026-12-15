@@ -1,6 +1,12 @@
 package com.boolzzz.osmecho.ui.screens
 
 import androidx.compose.foundation.clickable
+import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.CardDefaults
+import androidx.compose.foundation.BorderStroke
+import com.boolzzz.osmecho.player.PlayerController
+import com.boolzzz.osmecho.ui.components.PackButton
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,8 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.NavigateBefore
-import androidx.compose.material.icons.automirrored.filled.NavigateNext
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Folder
@@ -42,6 +47,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -64,12 +71,16 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VocabGroupsScreen(repository: OsmechoRepository) {
+fun VocabGroupsScreen(repository: OsmechoRepository, control: PlayerController, showListening: () -> Unit) {
     val scope = rememberCoroutineScope()
     val groups by repository.groupsFlow.collectAsState(initial = emptyList())
     val allWords by repository.allWordsFlow.collectAsState(initial = emptyList())
 
-    var selectedGroup by remember { mutableStateOf<GroupWithCount?>(null) }
+    val session by control.vocab.active.collectAsState()
+    val state by control.state.collectAsState()
+    var renaming by remember { mutableStateOf<GroupWithCount?>(null) }
+    var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val selectedGroup = groups.firstOrNull { it.id == selectedId }
     var showCreateDialog by remember { mutableStateOf(false) }
     var newGroupName by remember { mutableStateOf("") }
     var newGroupDesc by remember { mutableStateOf("") }
@@ -80,11 +91,13 @@ fun VocabGroupsScreen(repository: OsmechoRepository) {
 
     if (selectedGroup != null) {
         GroupStudyScreen(
-            group = selectedGroup!!,
+            group = selectedGroup,
+            control = control,
+            showListening = showListening,
             repository = repository,
             onBack = {
                 repository.tts.stopSpeaking()
-                selectedGroup = null
+                selectedId = null
             }
         )
         return
@@ -118,11 +131,21 @@ fun VocabGroupsScreen(repository: OsmechoRepository) {
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            session?.let { listening ->
+                item {
+                    FilledTonalButton(showListening, Modifier.fillMaxWidth()) {
+                        Text("返回听词  ·  ${listening.words[listening.index].lemma}")
+                    }
+                }
+            }
+            state.error?.let { message -> item { Text(message, color = MaterialTheme.colorScheme.error) } }
             items(groups, key = { it.id }) { group ->
                 Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { selectedGroup = group }
+                        .clickable { selectedId = group.id }
                 ) {
                     Row(
                         modifier = Modifier
@@ -158,6 +181,7 @@ fun VocabGroupsScreen(repository: OsmechoRepository) {
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary
                         )
+                        IconButton(onClick = { renaming = group }) { Icon(Icons.Default.Edit, "重命名") }
                         IconButton(onClick = { groupToDelete = group }) {
                             Icon(
                                 Icons.Default.Delete,
@@ -172,6 +196,15 @@ fun VocabGroupsScreen(repository: OsmechoRepository) {
         }
     }
 
+    renaming?.let { g ->
+        var name by remember(g.id) { mutableStateOf(g.name) }
+        AlertDialog(onDismissRequest = { renaming = null }, title = { Text("重命名词单") },
+            text = { OutlinedTextField(name, { name = it }, singleLine = true) },
+            confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = {
+                renaming = null
+                scope.launch { repository.renameGroup(g.id, name, g.description) }
+            }) { Text("保存") } })
+    }
     if (showCreateDialog) {
         AlertDialog(
             onDismissRequest = { showCreateDialog = false },
@@ -236,15 +269,20 @@ fun VocabGroupsScreen(repository: OsmechoRepository) {
 @Composable
 private fun GroupStudyScreen(
     group: GroupWithCount,
+    control: PlayerController,
+    showListening: () -> Unit,
     repository: OsmechoRepository,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val words by repository.observeWordsInGroup(group.id).collectAsState(initial = emptyList())
+    BackHandler(onBack = onBack)
+    val session by control.vocab.active.collectAsState()
+    val playback by control.state.collectAsState()
+    val words by remember(group.id) { repository.observeWordsInGroup(group.id) }.collectAsState(initial = emptyList())
 
-    var isCardMode by remember { mutableStateOf(true) }
-    var hideKnown by remember { mutableStateOf(false) }
-    var cardIndex by remember { mutableIntStateOf(0) }
+    var isCardMode by rememberSaveable(group.id) { mutableStateOf(true) }
+    var hideKnown by rememberSaveable(group.id) { mutableStateOf(false) }
+    var cardIndex by rememberSaveable(group.id) { mutableIntStateOf(0) }
     var sheetWord by remember { mutableStateOf<WordEntity?>(null) }
 
     val displayWords = remember(words, hideKnown) {
@@ -289,6 +327,17 @@ private fun GroupStudyScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            if (words.isNotEmpty()) Column(Modifier.padding(horizontal = 16.dp)) {
+                Button(onClick = {
+                    if (session?.group != group.id) control.listen(group.id, words, com.boolzzz.osmecho.player.ListenOptions())
+                    showListening()
+                }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (session?.group == group.id) "返回听词模式" else "🎧  听词模式 · 锁屏后台连播")
+                }
+                PackButton(repository, "group:${group.id}", "下载本词单离线语音",
+                    remember(words) { words.associate { it.lemma to it.sampleSentence } })
+                playback.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -333,7 +382,7 @@ private fun GroupStudyScreen(
                         .fillMaxSize()
                         .padding(horizontal = 16.dp)
                 ) {
-                    WordStudyCardContent(
+                    key(currentWord.lemma) { WordStudyCardContent(
                         lemma = currentWord.lemma,
                         contextSentence = currentWord.sampleSentence,
                         repository = repository,
@@ -341,7 +390,7 @@ private fun GroupStudyScreen(
                             .weight(1f)
                             .verticalScroll(rememberScrollState())
                             .padding(vertical = 8.dp)
-                    )
+                    ) }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -356,7 +405,7 @@ private fun GroupStudyScreen(
                             enabled = cardIndex > 0,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.NavigateBefore, contentDescription = null)
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
                             Text("上一个")
                         }
                         Button(
@@ -368,7 +417,7 @@ private fun GroupStudyScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("下一个")
-                            Icon(Icons.AutoMirrored.Filled.NavigateNext, contentDescription = null)
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
                         }
                     }
                 }

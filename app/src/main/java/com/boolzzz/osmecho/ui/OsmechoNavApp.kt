@@ -1,6 +1,12 @@
 package com.boolzzz.osmecho.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.MaterialTheme
+import com.boolzzz.osmecho.ui.screens.ListeningScreen
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -13,11 +19,6 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.boolzzz.osmecho.data.repo.OsmechoRepository
@@ -42,69 +43,60 @@ fun OsmechoNavApp(
     pendingSharedText: String?,
     onSharedTextConsumed: () -> Unit
 ) {
-    var currentTab by remember { mutableStateOf(MainTab.LIBRARY) }
-    var activePlayerVideoId by remember { mutableStateOf<Long?>(null) }
-    var inspectingVocabVideoId by remember { mutableStateOf<Long?>(null) }
+    val tabStates = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    var currentTab by rememberSaveable { mutableStateOf(MainTab.LIBRARY) }
+    var inspecting by rememberSaveable { mutableStateOf<Long?>(null) }
+    var immersive by rememberSaveable { mutableStateOf(false) }
+    val playback by playerController.state.collectAsState()
+    val listening by playerController.vocab.active.collectAsState()
 
-    // If user shares a link into Osmecho, jump to Library tab so the import dialog opens immediately
-    if (!pendingSharedText.isNullOrBlank() && currentTab != MainTab.LIBRARY) {
-        currentTab = MainTab.LIBRARY
-        inspectingVocabVideoId = null
-    }
-
-    if (inspectingVocabVideoId != null) {
-        VideoVocabScreen(
-            videoId = inspectingVocabVideoId!!,
-            repository = repository,
-            onBack = { inspectingVocabVideoId = null },
-            onStartListening = { vid ->
-                inspectingVocabVideoId = null
-                activePlayerVideoId = vid
-                currentTab = MainTab.PLAYER
-            }
-        )
-        return
-    }
-
-    Scaffold(
-        bottomBar = {
-            NavigationBar {
-                MainTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = currentTab == tab,
-                        onClick = { currentTab = tab },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) }
-                    )
-                }
-            }
+    LaunchedEffect(pendingSharedText) {
+        if (!pendingSharedText.isNullOrBlank()) {
+            currentTab = MainTab.LIBRARY
+            inspecting = null
+            immersive = false
         }
-    ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            when (currentTab) {
-                MainTab.LIBRARY -> LibraryScreen(
-                    repository = repository,
-                    pendingSharedText = pendingSharedText,
-                    onSharedTextConsumed = onSharedTextConsumed,
-                    onOpenVocab = { vid -> inspectingVocabVideoId = vid },
-                    onOpenPlayer = { vid ->
-                        activePlayerVideoId = vid
-                        currentTab = MainTab.PLAYER
+    }
+    fun navigateToVideo(id: Long, at: Long? = null) {
+        inspecting = null
+        immersive = false
+        currentTab = MainTab.PLAYER
+        if (at == null) playerController.openVideo(id) else playerController.jumpToVideoClip(id, at)
+    }
+
+    CompositionLocalProvider(LocalClip provides { id, at -> navigateToVideo(id, at) }) {
+        val video = inspecting
+        when {
+            video != null -> {
+                BackHandler { inspecting = null }
+                VideoVocabScreen(video, repository, { inspecting = null }, { navigateToVideo(it) })
+            }
+            immersive && listening != null -> ListeningScreen(playerController, listening!!) { immersive = false }
+            else -> Scaffold(bottomBar = {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                    MainTab.entries.forEach { tab ->
+                        NavigationBarItem(selected = currentTab == tab,
+                            onClick = { currentTab = tab },
+                            icon = { Icon(tab.icon, null) }, label = { Text(tab.label) })
                     }
-                )
-                MainTab.VOCAB -> VocabGroupsScreen(repository = repository)
-                MainTab.PLAYER -> PlayerScreen(
-                    videoId = activePlayerVideoId,
-                    repository = repository,
-                    playerController = playerController,
-                    onOpenVideoVocab = { vid -> inspectingVocabVideoId = vid }
-                )
-                MainTab.SETTINGS -> SettingsScreen(repository = repository)
+                }
+            }) { padding ->
+                Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+                    tabStates.SaveableStateProvider(currentTab.name) {
+                        when (currentTab) {
+                            MainTab.LIBRARY -> LibraryScreen(repository, pendingSharedText, onSharedTextConsumed,
+                                { inspecting = it }, { navigateToVideo(it) })
+                            MainTab.VOCAB -> VocabGroupsScreen(repository, playerController) { immersive = true }
+                            MainTab.PLAYER -> if (listening != null) {
+                                ListeningScreen(playerController, listening!!) { currentTab = MainTab.VOCAB }
+                            } else PlayerScreen(playback.currentVideoId, repository, playerController) { inspecting = it }
+                            MainTab.SETTINGS -> SettingsScreen(repository)
+                        }
+                    }
+                }
             }
         }
     }
 }
+
+val LocalClip = staticCompositionLocalOf<(Long, Long) -> Unit> { error("Missing video navigation") }

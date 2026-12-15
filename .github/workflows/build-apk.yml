@@ -27,42 +27,52 @@ jobs:
         with:
           gradle-version: 8.10.2
 
-      - name: Generate Release Signing Keystore (RSA 2048, V1+V2+V3)
-        run: |
-          keytool -genkeypair -v \
-            -keystore "$RUNNER_TEMP/osmecho-release.jks" \
-            -storetype PKCS12 \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -alias osmecho \
-            -storepass osmecho_release_2026 \
-            -keypass osmecho_release_2026 \
-            -dname "CN=Osmecho, OU=Learning, O=Boolzzz, L=Shanghai, ST=Shanghai, C=CN"
+      - name: Check Room v1 migration and DAO SQL
+        run: python3 tools/check_room_migration.py -v
 
-      - name: Build Signed Release Android APK
+      - name: Restore signing key, build and verify release
+        shell: bash
         env:
           OSMECHO_KEYSTORE_PATH: ${{ runner.temp }}/osmecho-release.jks
-          OSMECHO_STORE_PASSWORD: osmecho_release_2026
-          OSMECHO_KEY_ALIAS: osmecho
-          OSMECHO_KEY_PASSWORD: osmecho_release_2026
-        run: gradle assembleRelease --stacktrace
-
-      - name: Prepare & Verify APK Signature
+          OSMECHO_KEYSTORE_BASE64: ${{ secrets.OSMECHO_KEYSTORE_BASE64 }}
+          OSMECHO_STORE_PASSWORD: ${{ secrets.OSMECHO_STORE_PASSWORD }}
+          OSMECHO_KEY_ALIAS: ${{ secrets.OSMECHO_KEY_ALIAS }}
+          OSMECHO_KEY_PASSWORD: ${{ secrets.OSMECHO_KEY_PASSWORD }}
+          PINNED_SHA256: ${{ vars.OSMECHO_CERT_SHA256 }}
         run: |
+          set -euo pipefail
+          umask 077
+          for name in OSMECHO_KEYSTORE_BASE64 OSMECHO_STORE_PASSWORD OSMECHO_KEY_ALIAS OSMECHO_KEY_PASSWORD; do
+            value="${!name-}"
+            if [[ -z "${value//[[:space:]]/}" ]]; then
+              echo "::error::请先配置 GitHub Actions Secret $name，必须使用同一份正式签名密钥"
+              exit 1
+            fi
+          done
+          trap 'rm -f "$OSMECHO_KEYSTORE_PATH"' EXIT
+          printf '%s' "$OSMECHO_KEYSTORE_BASE64" | base64 --decode > "$OSMECHO_KEYSTORE_PATH"
+          unset OSMECHO_KEYSTORE_BASE64
+          expected=$(keytool -exportcert -keystore "$OSMECHO_KEYSTORE_PATH" -alias "$OSMECHO_KEY_ALIAS" \
+            -storepass:env OSMECHO_STORE_PASSWORD | sha256sum | cut -d' ' -f1)
+          gradle --no-daemon assembleRelease --stacktrace
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/Osmecho-v1.0.0.apk
-          ls -lh dist/Osmecho-v1.0.0.apk
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --verbose --print-certs dist/Osmecho-v1.0.0.apk
+          apk=dist/Osmecho-v1.1.0.apk
+          cp app/build/outputs/apk/release/app-release.apk "$apk"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$signer" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/verify.txt"
+          actual=$(awk '/^Signer #1 certificate SHA-256 digest:/ {print tolower($NF)}' "$RUNNER_TEMP/verify.txt")
+          pin=$(printf '%s' "$PINNED_SHA256" | tr -d ': ' | tr 'A-F' 'a-f')
+          if [[ "$actual" != "$expected" || ( -n "$pin" && "$actual" != "$pin" ) ]]; then
+            echo "::error::APK 签名 SHA-256 指纹不匹配，停止发布"
+            exit 1
           fi
+          echo "证书 SHA-256 $actual" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Osmecho-APK
-          path: dist/Osmecho-v1.0.0.apk
+          path: dist/Osmecho-v1.1.0.apk
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -71,14 +81,14 @@ jobs:
           name: Osmecho Latest APK
           body: |
             ### Osmecho Android 安装包
-            - 直接点击下方 `Osmecho-v1.0.0.apk` 下载到 Android 手机安装。
-            - 下载链接：`https://github.com/${{ github.repository }}/releases/download/latest/Osmecho-v1.0.0.apk`
-          files: dist/Osmecho-v1.0.0.apk
+            - 直接点击下方 `Osmecho-v1.1.0.apk` 下载到 Android 手机安装。
+            - 下载链接：`https://github.com/${{ github.repository }}/releases/download/latest/Osmecho-v1.1.0.apk`
+          files: dist/Osmecho-v1.1.0.apk
           make_latest: true
 
       - name: Generate Download Summary & QR Code
         run: |
-          APK_URL="https://github.com/${{ github.repository }}/releases/download/latest/Osmecho-v1.0.0.apk"
+          APK_URL="https://github.com/${{ github.repository }}/releases/download/latest/Osmecho-v1.1.0.apk"
           echo "## 🎉 Osmecho APK 构建成功！" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**直链下载：** [$APK_URL]($APK_URL)" >> $GITHUB_STEP_SUMMARY

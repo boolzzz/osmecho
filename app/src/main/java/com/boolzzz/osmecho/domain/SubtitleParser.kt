@@ -12,8 +12,16 @@ object SubtitleParser {
     private val multiSpaceRegex = Regex("""\s+""")
 
     fun parseFile(file: File): List<TranscriptSegment> {
-        val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return emptyList()
-        return parseText(text)
+        return parseBytes(file.readBytes())
+    }
+
+    fun parseBytes(bytes: ByteArray): List<TranscriptSegment> {
+        val charset = when {
+            bytes.size >= 2 && bytes[0] == 0xff.toByte() && bytes[1] == 0xfe.toByte() -> Charsets.UTF_16LE
+            bytes.size >= 2 && bytes[0] == 0xfe.toByte() && bytes[1] == 0xff.toByte() -> Charsets.UTF_16BE
+            else -> Charsets.UTF_8
+        }
+        return parseText(String(bytes, charset))
     }
 
     fun parseText(raw: String): List<TranscriptSegment> {
@@ -68,7 +76,7 @@ object SubtitleParser {
         val cleaned = mutableListOf<TranscriptSegment>()
         for (seg in segments) {
             val prev = cleaned.lastOrNull()
-            if (prev == null) {
+            if (prev == null || seg.startMs < prev.startMs || seg.startMs > prev.endMs + 150L) {
                 cleaned.add(seg)
                 continue
             }
@@ -77,11 +85,12 @@ object SubtitleParser {
 
             when {
                 // Exact duplicate
-                prevLower == currLower -> {
+                prevLower == currLower && seg.startMs < prev.endMs -> {
                     cleaned[cleaned.lastIndex] = prev.copy(endMs = maxOf(prev.endMs, seg.endMs))
                 }
+                prevLower == currLower -> cleaned.add(seg)
                 // Current cue strictly extends previous rolling cue
-                currLower.startsWith(prevLower) && (seg.startMs - prev.startMs) < 4000L -> {
+                currLower.startsWith("$prevLower ") && (seg.startMs - prev.startMs) < 4000L -> {
                     cleaned[cleaned.lastIndex] = prev.copy(
                         endMs = maxOf(prev.endMs, seg.endMs),
                         textEn = seg.textEn

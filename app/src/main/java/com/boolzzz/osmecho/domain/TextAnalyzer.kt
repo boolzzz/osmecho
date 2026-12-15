@@ -3,7 +3,8 @@ package com.boolzzz.osmecho.domain
 data class AnalyzedWord(
     val lemma: String,
     val frequency: Int,
-    val firstContextSentence: String
+    val firstContextSentence: String,
+    val firstLineIndex: Int
 )
 
 data class ClickableToken(
@@ -256,9 +257,9 @@ object TextAnalyzer {
 
     fun analyzeSentences(sentences: List<String>): List<AnalyzedWord> {
         val counts = LinkedHashMap<String, Int>()
-        val firstContext = HashMap<String, String>()
+        val firstContext = HashMap<String, Int>()
 
-        for (sentence in sentences) {
+        for ((index, sentence) in sentences.withIndex()) {
             val matches = wordRegex.findAll(sentence)
             for (m in matches) {
                 val raw = m.value
@@ -269,7 +270,7 @@ object TextAnalyzer {
                 if (isStopWord(lemma)) continue
                 counts[lemma] = (counts[lemma] ?: 0) + 1
                 if (!firstContext.containsKey(lemma)) {
-                    firstContext[lemma] = sentence.trim()
+                    firstContext[lemma] = index
                 }
             }
         }
@@ -280,7 +281,8 @@ object TextAnalyzer {
                 AnalyzedWord(
                     lemma = lemma,
                     frequency = freq,
-                    firstContextSentence = firstContext[lemma].orEmpty()
+                    firstContextSentence = sentences[firstContext.getValue(lemma)].trim(),
+                    firstLineIndex = firstContext.getValue(lemma)
                 )
             }
     }

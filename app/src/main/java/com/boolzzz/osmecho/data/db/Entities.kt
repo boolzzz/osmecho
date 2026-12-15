@@ -1,5 +1,6 @@
 package com.boolzzz.osmecho.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -18,6 +19,17 @@ object WordStatus {
     }
 }
 
+object ImportStage {
+    const val DOWNLOADING = "DOWNLOADING"
+    const val SUBTITLES = "SUBTITLES"
+    const val TRANSCRIBING = "TRANSCRIBING"
+    const val ANALYZING = "ANALYZING"
+    const val TRANSLATING = "TRANSLATING"
+    const val READY = "READY"
+    const val PARTIAL = "PARTIAL"
+    const val FAILED = "FAILED"
+}
+
 @Entity(tableName = "videos")
 data class VideoEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -30,7 +42,11 @@ data class VideoEntity(
     val durationMs: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),
     val lastPlayedPositionMs: Long = 0L,
-    val playCount: Int = 0
+    val playCount: Int = 0,
+    @ColumnInfo(defaultValue = "'READY'") val importStage: String = ImportStage.READY,
+    @ColumnInfo(defaultValue = "''") val importMessage: String = "",
+    @ColumnInfo(defaultValue = "0") val totalTokenCount: Int = 0,
+    val subtitleSourceUri: String? = null
 )
 
 @Entity(
@@ -68,7 +84,9 @@ data class WordEntity(
     val wordAudioPath: String? = null,
     val explanationAudioPath: String? = null,
     val status: Int = WordStatus.NEW,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    @ColumnInfo(defaultValue = "''") val partOfSpeech: String = "",
+    @ColumnInfo(defaultValue = "''") val aiSampleSentence: String = ""
 ) {
     val hasAiExplanation: Boolean
         get() = vocabStyleBlurbEn.isNotBlank() || shortDefEn.isNotBlank()
@@ -91,7 +109,8 @@ data class VideoWordEntity(
     val videoId: Long,
     val lemma: String,
     val frequency: Int,
-    val firstContextSentence: String = ""
+    val firstContextSentence: String = "",
+    @ColumnInfo(defaultValue = "0") val firstStartMs: Long = 0L
 )
 
 @Serializable
