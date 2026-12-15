@@ -61,7 +61,7 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "$apk"
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$signer" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/verify.txt"
-          actual=$(grep -i "Signer #1 certificate SHA-256 digest:" "$RUNNER_TEMP/verify.txt" | head -n 1 | awk "{print tolower(\$NF)}" | tr -d ":\r\n[:space:]") || actual=''
+          actual=$(grep -i "certificate SHA-256 digest:" "$RUNNER_TEMP/verify.txt" | head -n 1 | awk "{print tolower(\$NF)}" | tr -d ":\r\n[:space:]") || actual=''
           pin=$(printf '%s' "$PINNED_SHA256" | sed -z 's/^[[:space:]]*SHA256[[:space:]]*://I' | tr -d ":\r\n[:space:]" | tr '[:upper:]' '[:lower:]')
           printf 'expected=%s\nactual=%s\npin=%s\n' "$expected" "$actual" "$pin"
           if [[ "$actual" != "$expected" || ( -n "$pin" && "$actual" != "$pin" ) ]]; then
