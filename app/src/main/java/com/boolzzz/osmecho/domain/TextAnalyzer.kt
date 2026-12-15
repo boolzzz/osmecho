@@ -255,7 +255,25 @@ object TextAnalyzer {
         return lemma.length <= 2 || lemma in stopWords
     }
 
-    fun analyzeSentences(sentences: List<String>): List<AnalyzedWord> {
+    private val excludedNames = """
+        steve kaufmann vance trump biden elon musk john michael david james robert william richard thomas
+        charles daniel matthew anthony mark paul andrew joshua kenneth kevin brian george edward ronald
+        timothy jason jeffrey ryan jacob gary nicholas eric stephen jonathan larry justin scott brandon
+        benjamin samuel frank gregory raymond alexander patrick jack dennis jerry mary patricia jennifer
+        linda elizabeth barbara susan jessica sarah karen lisa nancy betty margaret sandra ashley emily
+        donna michelle carol amanda melissa deborah stephanie rebecca sharon laura cynthia peter tom alice
+        china chinese america american usa britain british england english uk europe european asia asian
+        africa african russia russian japan japanese korea korean france french germany german spain spanish
+        italy italian canada canadian australia australian india indian brazil mexico ukraine israel taiwan
+        antarctica oceania beijing shanghai london paris tokyo washington california texas york berlin sydney
+        singapore chicago boston seattle madrid rome youtube bilibili twitter tiktok douyin google apple
+        microsoft amazon facebook instagram openai netflix monday tuesday wednesday thursday friday saturday
+        sunday january february march april may june july august september october november december
+    """.trim().split(Regex("\\s+")).toSet()
+
+    fun analyzeSentences(sentences: List<String>, catalog: VocabTagCatalog): List<AnalyzedWord> {
+        val capitals = mutableSetOf<String>()
+        val lowercase = mutableSetOf<String>()
         val counts = LinkedHashMap<String, Int>()
         val firstContext = HashMap<String, Int>()
 
@@ -267,7 +285,14 @@ object TextAnalyzer {
                 val baseRaw = raw.lowercase()
                 if (baseRaw.contains("'") && !baseRaw.endsWith("'s")) continue
                 val lemma = lemmatize(raw)
-                if (isStopWord(lemma)) continue
+                if (isStopWord(lemma) || baseRaw.removeSuffix("'s") in excludedNames || lemma in excludedNames) continue
+                if (raw.first().isLowerCase()) {
+                    lowercase += lemma
+                } else {
+                    var previous = m.range.first - 1
+                    while (previous >= 0 && sentence[previous].isWhitespace()) previous--
+                    if (previous >= 0 && sentence[previous] !in ".!?:\"'[(") capitals += lemma
+                }
                 counts[lemma] = (counts[lemma] ?: 0) + 1
                 if (!firstContext.containsKey(lemma)) {
                     firstContext[lemma] = index
@@ -276,6 +301,7 @@ object TextAnalyzer {
         }
 
         return counts.entries
+            .filterNot { (lemma, _) -> lemma in capitals && lemma !in lowercase && !catalog.isStandardDictionaryWord(lemma) }
             .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
             .map { (lemma, freq) ->
                 AnalyzedWord(
@@ -292,10 +318,11 @@ object TextAnalyzer {
             val wordPart = match.groups[1]?.value
             if (wordPart != null) {
                 val lower = wordPart.lowercase()
-                val lemma = if (lower.contains("'") && !lower.endsWith("'s")) {
-                    null
-                } else {
-                    lemmatize(wordPart).takeIf { it.length >= 2 }
+                val base = lower.removeSuffix("'s")
+                val lemma = when {
+                    base in excludedNames -> base
+                    lower.contains("'") && !lower.endsWith("'s") -> null
+                    else -> lemmatize(wordPart).takeIf { it.length >= 2 }
                 }
                 ClickableToken(displayText = wordPart, lemma = lemma)
             } else {

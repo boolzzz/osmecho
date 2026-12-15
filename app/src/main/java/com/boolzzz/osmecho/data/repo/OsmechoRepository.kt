@@ -6,6 +6,7 @@ import com.boolzzz.osmecho.data.db.*
 import com.boolzzz.osmecho.data.prefs.AppPreferences
 import com.boolzzz.osmecho.data.prefs.AppSettings
 import com.boolzzz.osmecho.domain.TextAnalyzer
+import com.boolzzz.osmecho.domain.VocabTagCatalog
 import com.boolzzz.osmecho.network.EdgeTtsService
 import com.boolzzz.osmecho.network.MediaIngestionService
 import com.boolzzz.osmecho.network.TranscriptSegment
@@ -38,7 +39,8 @@ class OsmechoRepository(
     val transcriber: AudioTranscriber,
     appScope: CoroutineScope,
     val tts: EdgeTtsService,
-    val ingestion: MediaIngestionService
+    val ingestion: MediaIngestionService,
+    val catalog: VocabTagCatalog
 ) {
     private val backupJson = Json {
         prettyPrint = true
@@ -120,27 +122,42 @@ class OsmechoRepository(
                 SubtitleLineEntity(videoId = videoId, indexInVideo = index, startMs = seg.startMs,
                     endMs = seg.endMs, textEn = seg.textEn, textZh = seg.textZh)
             }
-            val analyzed = TextAnalyzer.analyzeSentences(segments.map { it.textEn })
+            replaceVocabulary(videoId, lines, replaceSubtitles = true)
+        }
+
+    suspend fun reextractVocabulary(videoId: Long): Result<Int> = resultOf {
+        editableVideo(videoId)
+        val lines = db.subtitleDao().getSubtitles(videoId)
+        require(lines.isNotEmpty()) { "该视频暂无英文字幕" }
+        replaceVocabulary(videoId, lines, replaceSubtitles = false)
+    }
+
+    private suspend fun replaceVocabulary(videoId: Long, lines: List<SubtitleLineEntity>, replaceSubtitles: Boolean) =
+        withContext(Dispatchers.Default) {
+            val analyzed = TextAnalyzer.analyzeSentences(lines.map { it.textEn }, catalog)
             val words = analyzed.map { WordEntity(lemma = it.lemma, sampleSentence = it.firstContextSentence) }
             val links = analyzed.map {
                 VideoWordEntity(videoId, it.lemma, it.frequency, it.firstContextSentence,
-                    segments[it.firstLineIndex].startMs)
+                    lines[it.firstLineIndex].startMs)
             }
             db.withTransaction {
-                db.subtitleDao().deleteForVideo(videoId)
-                db.subtitleDao().insertAll(lines)
+                if (replaceSubtitles) {
+                    db.subtitleDao().deleteForVideo(videoId)
+                    db.subtitleDao().insertAll(lines)
+                }
                 db.wordDao().insertAllIgnore(words)
                 db.wordDao().deleteVideoWords(videoId)
                 db.wordDao().insertVideoWords(links)
                 db.videoDao().updateTokenCount(videoId, links.sumOf { it.frequency })
             }
+            links.size
         }
 
     internal suspend fun translateMissing(videoId: Long, settings: AppSettings): Int {
         val subs = db.subtitleDao().getSubtitles(videoId)
         require(subs.isNotEmpty()) { "该视频暂无英文字幕" }
         val pending = subs.filter { it.textZh.isBlank() }
-        for (batch in pending.chunked(32)) {
+        for (batch in pending.chunked(AiGateway.SUBTITLE_BATCH_SIZE)) {
             val translations = llm.translateSubtitlesBatch(settings, batch.map { SubtitleRequest(it.id, it.textEn) })
             db.withTransaction {
                 batch.forEach { db.subtitleDao().updateTranslation(it.id, translations.getValue(it.id)) }
@@ -334,6 +351,12 @@ class OsmechoRepository(
     suspend fun deleteGroup(groupId: Long) {
         val existing = db.wordGroupDao().getAllGroups().firstOrNull { it.id == groupId } ?: return
         db.wordGroupDao().deleteGroup(existing)
+    }
+
+    suspend fun addManualWord(lemma: String, groupId: Long?, name: String): Result<Unit> = resultOf {
+        db.withTransaction {
+            addWordsToGroup(groupId ?: createGroup(name), listOf(lemma))
+        }
     }
 
     suspend fun addWordsToGroup(groupId: Long, lemmas: List<String>) = db.withTransaction {

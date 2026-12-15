@@ -7,6 +7,8 @@ import java.time.format.DateTimeFormatter
 import kotlin.random.Random
 
 object AiRetryPolicy {
+    private val rateBackoff = longArrayOf(6_000L, 15_000L, 30_000L)
+
     fun retryAfterMs(header: String?): Long? {
         val value = header?.trim() ?: return null
         value.toLongOrNull()?.let { return it.coerceIn(0, Long.MAX_VALUE / 1000) * 1000 }
@@ -22,9 +24,12 @@ object AiRetryPolicy {
             try {
                 return block()
             } catch (e: AiError) {
+                val limited = e.kind == AiError.Kind.RATE_LIMIT && e.retryAfterMs == null
+                val retries = if (limited) rateBackoff.size else 2
                 if (e.kind !in setOf(AiError.Kind.NETWORK, AiError.Kind.SERVER, AiError.Kind.RATE_LIMIT)
-                    || attempt >= 2 || (e.retryAfterMs ?: 0L) > 120_000L) throw e
-                delay(maxOf(e.retryAfterMs ?: 0L, (1000L shl attempt) + Random.nextLong(500)))
+                    || attempt >= retries || (e.retryAfterMs ?: 0L) > 120_000L) throw e
+                val backoff = if (limited) rateBackoff[attempt] else 1000L shl attempt
+                delay(maxOf(e.retryAfterMs ?: 0L, backoff + Random.nextLong(500)))
                 attempt++
             }
         }

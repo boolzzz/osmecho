@@ -7,6 +7,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.foundation.BorderStroke
 import com.boolzzz.osmecho.player.PlayerController
 import com.boolzzz.osmecho.ui.components.PackButton
+import com.boolzzz.osmecho.ui.components.ManualWordButton
+import com.boolzzz.osmecho.ui.components.ExamBadges
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -115,7 +117,8 @@ fun VocabGroupsScreen(repository: OsmechoRepository, control: PlayerController, 
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                }
+                },
+                actions = { ManualWordButton(repository) }
             )
         },
         floatingActionButton = {
@@ -312,6 +315,7 @@ private fun GroupStudyScreen(
                     }
                 },
                 actions = {
+                    ManualWordButton(repository, group.id)
                     IconButton(onClick = { isCardMode = !isCardMode }) {
                         Icon(
                             imageVector = if (isCardMode) Icons.Default.ViewList else Icons.Default.Style,
@@ -454,6 +458,7 @@ private fun GroupStudyScreen(
                                             color = MaterialTheme.colorScheme.primary
                                         )
                                     }
+                                    ExamBadges(repository, w.lemma)
                                     if (w.shortDefEn.isNotBlank()) {
                                         Text(
                                             w.shortDefEn,

@@ -27,4 +27,6 @@
 
 ## 手机安装方法
 
-先在 GitHub Actions Secrets 配置固定正式密钥的 OSMECHO_KEYSTORE_BASE64、OSMECHO_STORE_PASSWORD、OSMECHO_KEY_ALIAS、OSMECHO_KEY_PASSWORD。可在仓库变量 OSMECHO_CERT_SHA256 固定证书指纹。旧版若使用不同证书，需先导出词单备份，卸载会移除本地媒体和数据。配置完成并推送到 main 后，GitHub Actions 会自动在云端免费编译安装包并发布到本仓库的 **Releases** 页面，直接下载 `Osmecho-v1.1.0.apk` 或在 Actions 构建摘要中扫码即可安装。
+离线考纲索引随包提供基础版。运行 `python tools/generate_vocab_tags.py` 可从 [ECDICT](https://github.com/skywind3000/ECDICT) 和 [Qwerty Learner TEM8](https://github.com/RealKai42/qwerty-learner) 更新；CI 在打包前自动执行，下载失败保留原索引。
+
+先在 GitHub Actions Secrets 配置固定正式密钥的 OSMECHO_KEYSTORE_BASE64、OSMECHO_STORE_PASSWORD、OSMECHO_KEY_ALIAS、OSMECHO_KEY_PASSWORD。可在仓库变量 OSMECHO_CERT_SHA256 固定证书指纹。旧版若使用不同证书，需先导出词单备份，卸载会移除本地媒体和数据。配置完成并推送到 main 后，GitHub Actions 会自动在云端免费编译安装包并发布到本仓库的 **Releases** 页面，直接下载 `Osmecho-v1.1.1.apk` 或在 Actions 构建摘要中扫码即可安装。

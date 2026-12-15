@@ -17,7 +17,7 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 data class PlaybackRange(val start: Long, val end: Long? = null, val count: Int = 0,
-    val round: Int = 1, val sentence: Boolean = false)
+    val round: Int = 1, val sentence: Boolean = false, val sentenceStart: Long? = null)
 data class PlayerUiState(
     val currentVideoId: Long? = null, val isPlaying: Boolean = false,
     val durationMs: Long = 0, val playbackSpeed: Float = 1f,
@@ -256,7 +256,7 @@ class PlayerController(private val app: OsmechoApp) : Player.Listener {
 
     fun repeatLine(start: Long, end: Long, count: Int) {
         val from = (start - 100).coerceAtLeast(0)
-        ui.update { it.copy(loop = PlaybackRange(from, end + 120, count, sentence = true)) }
+        ui.update { it.copy(loop = PlaybackRange(from, end + 120, count, sentence = true, sentenceStart = start)) }
         seekTo(from)
         player?.play()
     }

@@ -22,7 +22,8 @@ import kotlinx.coroutines.launch
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLayoutResult
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -75,7 +76,7 @@ private fun VideoReader(id: Long, repo: OsmechoRepository, control: PlayerContro
         control.position.map { lineAt(lines, it) }.distinctUntilChanged()
     }.collectAsState(-1)
     val line = lines.getOrNull(index)
-    var count by remember { mutableIntStateOf(3) }
+    var loopTarget by remember { mutableStateOf<SubtitleLineEntity?>(null) }
     var sheet by remember { mutableStateOf<Pair<String, String>?>(null) }
     var resume by remember { mutableStateOf(false) }
     var showVideo by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
@@ -84,6 +85,22 @@ private fun VideoReader(id: Long, repo: OsmechoRepository, control: PlayerContro
     var message by remember { mutableStateOf<String?>(null) }
     val colors = MaterialTheme.colorScheme
     val range = state.loop
+    loopTarget?.let { target ->
+        val current = range?.takeIf { it.sentenceStart == target.startMs }
+        AlertDialog(onDismissRequest = { loopTarget = null }, title = { Text("单句循环设置") }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(target.textEn, style = MaterialTheme.typography.bodyLarge)
+                listOf(2, 3, 5, 0).forEach { rounds ->
+                    FilterChip(current?.count == rounds, {
+                        control.repeatLine(target.startMs, target.endMs, rounds)
+                        loopTarget = null
+                    }, { Text(if (rounds == 0) "无限循环" else "循环 $rounds 次") }, Modifier.fillMaxWidth())
+                }
+            }
+        }, dismissButton = {
+            if (current != null) TextButton({ control.clearLoop(); loopTarget = null }) { Text("取消循环") }
+        }, confirmButton = { TextButton({ loopTarget = null }) { Text("关闭") } })
+    }
     val ai: () -> Unit = {
         scope.launch {
             busy = true
@@ -114,11 +131,7 @@ private fun VideoReader(id: Long, repo: OsmechoRepository, control: PlayerContro
                         SubtitleMode.ENGLISH_ONLY -> "英文"
                         SubtitleMode.BLIND -> "盲听"
                     }) })
-                val speeds = listOf(.5f, .75f, .9f, 1f, 1.1f, 1.25f, 1.5f, 2f)
-                AssistChip({ control.setSpeed(speeds[(speeds.indexOf(state.playbackSpeed) + 1) % speeds.size]) },
-                    { Text("${state.playbackSpeed}×") })
-                AssistChip({ count = when (count) { 2 -> 3; 3 -> 5; 5 -> 0; else -> 2 } },
-                    { Text(if (count == 0) "单句 ∞" else "单句 $count×") })
+                SpeedPicker(state.playbackSpeed, control::setSpeed)
                 AssistChip(control::markAB, { Text(when {
                     range == null -> "设 A"
                     range.end == null -> "设 B"
@@ -169,7 +182,7 @@ private fun VideoReader(id: Long, repo: OsmechoRepository, control: PlayerContro
                             }) }.padding(20.dp, 14.dp), color = colors.onPrimaryContainer)
                     }
                 }
-                else -> Transcript(lines, index, statuses, mode, control, count, state.clipRequest) { key, sentence ->
+                else -> Transcript(lines, index, statuses, mode, control, range?.sentenceStart, { loopTarget = it }, state.clipRequest) { key, sentence ->
                     resume = settings.pauseOnWordTap && state.isPlaying
                     if (settings.pauseOnWordTap) control.pause()
                     sheet = key to sentence
@@ -192,9 +205,6 @@ private fun VideoReader(id: Long, repo: OsmechoRepository, control: PlayerContro
                     IconButton({ lines.getOrNull(index + 1)?.let { control.seekTo(it.startMs) } }, enabled = index < lines.lastIndex) {
                         Icon(Icons.Default.SkipNext, "下一句")
                     }
-                    IconButton({ line?.let { control.repeatLine(it.startMs, it.endMs, count) } }, enabled = line != null) {
-                        Icon(Icons.Default.RepeatOne, "循环当前句", tint = if (range?.sentence == true) colors.primary else colors.onSurface)
-                    }
                 }
                 Spacer(Modifier.height(6.dp))
             }
@@ -204,6 +214,27 @@ private fun VideoReader(id: Long, repo: OsmechoRepository, control: PlayerContro
         WordDetailBottomSheet(key, sentence, repo, beforeJump = { resume = false; sheet = null }) {
             sheet = null
             if (resume && settings.resumeAfterWordSheet) control.resumeIfCurrent(id)
+        }
+    }
+}
+
+@Composable
+private fun SpeedPicker(speed: Float, change: (Float) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        AssistChip({ expanded = true }, { Text("$speed×") })
+        DropdownMenu(expanded, { expanded = false }) {
+            Column(Modifier.width(296.dp).padding(horizontal = 16.dp)) {
+                Text("播放速度  $speed×", style = MaterialTheme.typography.titleMedium)
+                Slider(speed, { change((it * 20).roundToInt() / 20f) }, valueRange = 0.5f..2f, steps = 29)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    listOf(.75f, 1f, 1.25f, 1.5f).forEach { preset ->
+                        TextButton({ change(preset); expanded = false }, contentPadding = PaddingValues(3.dp)) {
+                            Text("$preset×")
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -223,8 +254,10 @@ private fun Timeline(control: PlayerController, duration: Long) {
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 private fun Transcript(lines: List<SubtitleLineEntity>, index: Int, statuses: Map<String, Int>,
-    mode: SubtitleMode, control: PlayerController, count: Int, clipRequest: Long, onWord: (String, String) -> Unit) {
+    mode: SubtitleMode, control: PlayerController, repeating: Long?,
+    configure: (SubtitleLineEntity) -> Unit, clipRequest: Long, onWord: (String, String) -> Unit) {
     val scroll = rememberLazyListState()
     val dragging by scroll.interactionSource.collectIsDraggedAsState()
     var follow by remember(clipRequest) { mutableStateOf(true) }
@@ -251,20 +284,43 @@ private fun Transcript(lines: List<SubtitleLineEntity>, index: Int, statuses: Ma
                                 else -> null
                             }
                             if (bg != null) addStyle(SpanStyle(background = bg), start, length)
-                            addLink(LinkAnnotation.Clickable(lemma, null) { tap(lemma, l.textEn) }, start, length)
+                            addStringAnnotation("word", lemma, start, length)
                         }
                     }
                 }
+                val jump = {
+                    control.seekTo(l.startMs)
+                    control.resumeIfCurrent(l.videoId)
+                }
+                var layout by remember(l.textEn) { mutableStateOf<TextLayoutResult?>(null) }
                 Column(Modifier.fillMaxWidth().background(if (active) palette.primaryContainer else palette.background,
-                    RoundedCornerShape(14.dp)).clickable { control.seekTo(l.startMs) }.padding(14.dp, 10.dp)) {
-                    Text(annotated, fontSize = 19.sp, lineHeight = 30.sp, fontFamily = FontFamily.Serif,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
+                    RoundedCornerShape(14.dp)).combinedClickable(onClick = jump, onLongClick = { configure(l) })
+                    .padding(14.dp, 10.dp)) {
+                    Row {
+                        Text(annotated, fontSize = 19.sp, lineHeight = 30.sp, fontFamily = FontFamily.Serif,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            onTextLayout = { layout = it }, modifier = Modifier.weight(1f).pointerInput(l, annotated) {
+                                detectTapGestures(onLongPress = { configure(l) }, onTap = { position ->
+                                    val result = layout ?: return@detectTapGestures
+                                    val cursor = result.getOffsetForPosition(position)
+                                    val offset = listOf(cursor, cursor - 1).firstOrNull {
+                                        it in annotated.indices && result.getBoundingBox(it).contains(position)
+                                    }
+                                    val word = offset?.let {
+                                        annotated.getStringAnnotations("word", it, it + 1).firstOrNull()?.item
+                                    }
+                                    if (word == null) jump() else tap(word, l.textEn)
+                                })
+                            })
+                        IconButton({ configure(l) }) {
+                            Icon(Icons.Default.RepeatOne, "单句循环设置",
+                                tint = if (repeating == l.startMs) palette.primary else palette.onSurfaceVariant)
+                        }
+                    }
                     if (mode == SubtitleMode.BILINGUAL && l.textZh.isNotBlank()) Text(l.textZh,
                         style = MaterialTheme.typography.bodyMedium, color = palette.onSurfaceVariant)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(formatDuration(l.startMs), style = MaterialTheme.typography.labelSmall, color = palette.primary)
-                        if (active) Text("   ↻  复读", Modifier.clickable { control.repeatLine(l.startMs, l.endMs, count) }
-                            .padding(6.dp), style = MaterialTheme.typography.labelMedium, color = palette.primary)
                     }
                 }
             }

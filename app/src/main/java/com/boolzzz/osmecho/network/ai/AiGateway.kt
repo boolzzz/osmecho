@@ -5,13 +5,28 @@ import com.boolzzz.osmecho.data.prefs.AppSettings
 import com.boolzzz.osmecho.data.prefs.LlmProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import android.os.SystemClock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 
 class AiGateway(private val prefs: AppPreferences) {
+    companion object {
+        const val SUBTITLE_BATCH_SIZE = 60
+    }
+
     internal val http = AiHttp()
+    private val pacing = Mutex()
+    private val nextRequest = mutableMapOf<LlmProvider, Long>()
+
+    private suspend fun pace(provider: LlmProvider) = pacing.withLock {
+        delay((nextRequest[provider] ?: 0L) - SystemClock.elapsedRealtime())
+        nextRequest[provider] = SystemClock.elapsedRealtime() + if (provider == LlmProvider.GEMINI) 4_000L else 500L
+    }
 
     private fun request(settings: AppSettings, url: String): Request.Builder {
         val key = settings.currentApiKey()
@@ -79,7 +94,7 @@ class AiGateway(private val prefs: AppPreferences) {
 
     suspend fun translateSubtitlesBatch(settings: AppSettings, items: List<SubtitleRequest>): Map<Long, String> {
         val rows = items.map { buildJsonObject { put("line_id", it.lineId.toString()); put("text", it.text) } }
-        return aligned(settings, rows, "line_id", 32, VocabularyPrompts.TRANSLATE,
+        return aligned(settings, rows, "line_id", SUBTITLE_BATCH_SIZE, VocabularyPrompts.TRANSLATE,
             listOf("line_id", "textZh")) { row ->
             row.string("textZh").takeIf { it.isNotBlank() && (row["textZh"] as? JsonPrimitive)?.isString == true }
         }
@@ -98,6 +113,7 @@ class AiGateway(private val prefs: AppPreferences) {
         for (batch in rows.chunked(batchSize)) {
             var pending = batch
             for (attempt in 1..3) {
+                pace(settings.activeProvider)
                 val reply = generate(settings, system, JsonArray(pending).toString(), schema)
                 val grouped = reply.array("items").filterIsInstance<JsonObject>().groupBy { it.string(id) }
                 for (input in pending) {

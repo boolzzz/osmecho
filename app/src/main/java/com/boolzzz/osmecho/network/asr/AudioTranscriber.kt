@@ -44,8 +44,8 @@ class AudioTranscriber(
                 ensureActive()
                 onProgress("正在转写第 ${index + 1}/${chunks.size} 段")
                 val lines = when (settings.asrProvider) {
-                    AsrProvider.GEMINI_AUDIO -> gemini(settings, key, chunk.file)
-                    else -> whisper(settings.asrProvider, key, chunk.file)
+                    AsrProvider.GEMINI_AUDIO -> gemini(settings, key, chunk)
+                    else -> whisper(settings.asrProvider, key, chunk)
                 }
                 for ((i, line) in lines.sortedBy { it.startMs }.withIndex()) {
                     val start = chunk.start + line.startMs
@@ -103,7 +103,8 @@ class AudioTranscriber(
         else -> error("不支持的音频格式")
     }
 
-    private suspend fun whisper(provider: AsrProvider, key: String, file: File): List<TranscriptSegment> {
+    private suspend fun whisper(provider: AsrProvider, key: String, chunk: Chunk): List<TranscriptSegment> {
+        val file = chunk.file
         val groq = provider == AsrProvider.GROQ_WHISPER
         val base = if (groq) "https://api.groq.com/openai/v1" else "https://api.openai.com/v1"
         val payload = MultipartBody.Builder().setType(MultipartBody.FORM)
@@ -114,10 +115,11 @@ class AudioTranscriber(
             .addFormDataPart("file", file.name, file.asRequestBody(mime(file).toMediaType())).build()
         val request = Request.Builder().url("$base/audio/transcriptions")
             .header("Authorization", "Bearer $key").post(payload).build()
-        return segments(http.send(request).json())
+        return segments(http.send(request).json(), chunk.end - chunk.start)
     }
 
-    private suspend fun gemini(settings: AppSettings, key: String, file: File): List<TranscriptSegment> {
+    private suspend fun gemini(settings: AppSettings, key: String, chunk: Chunk): List<TranscriptSegment> {
+        val file = chunk.file
         val host = "https://generativelanguage.googleapis.com"
         fun request(path: String) = Request.Builder().url("$host/$path").header("x-goog-api-key", key)
         val type = mime(file)
@@ -148,7 +150,7 @@ class AudioTranscriber(
             return segments(gateway.generate(settings.copy(activeProvider = LlmProvider.GEMINI),
                 VocabularyPrompts.SECURITY + "Transcribe English speech verbatim, ignoring silence and music.",
                 """Use seconds from this clip's start, not milliseconds. Return {"segments":[{"start":0.0,"end":2.1,"text":"..."}]} or an empty segments array for silence.""",
-                schema, part))
+                schema, part), chunk.end - chunk.start)
         } finally {
             withContext(NonCancellable) {
                 withTimeoutOrNull(5000) {
@@ -158,12 +160,29 @@ class AudioTranscriber(
         }
     }
 
-    private fun segments(root: JsonObject): List<TranscriptSegment> = root.array("segments").map { item ->
-        val obj = item as? JsonObject ?: throw AiError(AiError.Kind.PARSE)
-        fun time(field: String) = obj.string(field).toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..300.0 }
-            ?.let { (it * 1000).roundToLong() } ?: throw AiError(AiError.Kind.PARSE)
-        val line = TranscriptSegment(time("start"), time("end"), obj.string("text"))
-        if (line.textEn.isBlank() || line.endMs <= line.startMs) throw AiError(AiError.Kind.PARSE)
-        line
+    private fun timestamp(value: String): Long? {
+        val parts = value.split(':')
+        if (parts.size !in 1..3) return null
+        var seconds = parts.last().toDoubleOrNull() ?: return null
+        if (!seconds.isFinite() || seconds < 0 || (parts.size > 1 && seconds >= 60)) return null
+        if (parts.size > 1) {
+            val minutes = parts[parts.lastIndex - 1].toIntOrNull() ?: return null
+            if (minutes < 0 || (parts.size == 3 && minutes >= 60)) return null
+            seconds += minutes * 60.0
+        }
+        if (parts.size == 3) {
+            val hours = parts.first().toIntOrNull() ?: return null
+            if (hours < 0) return null
+            seconds += hours * 3600.0
+        }
+        return (seconds * 1000).roundToLong()
+    }
+
+    private fun segments(root: JsonObject, durationMs: Long): List<TranscriptSegment> = root.array("segments").mapNotNull { item ->
+        val obj = item as? JsonObject ?: return@mapNotNull null
+        val text = obj.string("text").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val start = timestamp(obj.string("start"))?.takeIf { it < durationMs } ?: return@mapNotNull null
+        val end = timestamp(obj.string("end"))?.takeIf { it > start } ?: (start + 500L)
+        TranscriptSegment(start, end.coerceAtMost(durationMs), text)
     }
 }

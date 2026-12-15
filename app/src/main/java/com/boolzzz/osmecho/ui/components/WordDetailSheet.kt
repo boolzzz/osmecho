@@ -27,6 +27,60 @@ import com.boolzzz.osmecho.data.repo.OsmechoRepository
 import kotlinx.coroutines.launch
 
 
+@Composable
+fun ExamBadges(repository: OsmechoRepository, lemma: String) {
+    val labels = remember(repository, lemma) { repository.catalog.badges(lemma) }
+    if (labels.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        labels.forEach { label ->
+            Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                Text(label, Modifier.padding(horizontal = 5.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+@Composable
+fun ManualWordButton(repository: OsmechoRepository, defaultGroup: Long? = null) {
+    var showDialog by remember { mutableStateOf(false) }
+    var detail by remember { mutableStateOf<String?>(null) }
+    TextButton({ showDialog = true }) { Text("手动加词") }
+    detail?.let { WordDetailBottomSheet(it, "", repository) { detail = null } }
+    if (!showDialog) return
+    val groups by repository.groupsFlow.collectAsState(emptyList())
+    val scope = rememberCoroutineScope()
+    var input by remember { mutableStateOf("") }
+    var selected by remember { mutableStateOf(defaultGroup) }
+    var name by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val lemma = input.trim().lowercase()
+    val valid = lemma.matches(Regex("[a-z]+(?:['-][a-z]+)*"))
+    AlertDialog(onDismissRequest = { if (!saving) showDialog = false }, title = { Text("手动加词") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            OutlinedTextField(input, { input = it }, label = { Text("英文单词") }, singleLine = true,
+                isError = input.isNotBlank() && !valid)
+            groups.forEach { group ->
+                FilterChip(selected == group.id, { selected = group.id }, { Text(group.name) })
+            }
+            FilterChip(selected == null, { selected = null }, { Text("＋ 新建分组") })
+            if (selected == null) OutlinedTextField(name, { name = it }, label = { Text("分组名称") }, singleLine = true)
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }, dismissButton = { TextButton({ showDialog = false }, enabled = !saving) { Text("取消") } }, confirmButton = {
+        Button(enabled = !saving && valid && (selected != null || name.isNotBlank()), onClick = {
+            saving = true
+            scope.launch {
+                repository.addManualWord(lemma, selected, name).onSuccess {
+                    detail = lemma
+                    showDialog = false
+                }.onFailure { error = it.message ?: "加入失败" }
+                saving = false
+            }
+        }) { Text("加入并查词") }
+    })
+}
+
 fun openVocabularyCom(context: Context, word: String) {
     val uri = Uri.parse("https://www.vocabulary.com/dictionary/${Uri.encode(word)}")
     runCatching { CustomTabsIntent.Builder().build().launchUrl(context, uri) }
@@ -75,6 +129,7 @@ fun WordStudyCardContent(lemma: String, contextSentence: String, repository: Osm
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(lemma, fontSize = 30.sp, lineHeight = 38.sp, fontWeight = FontWeight.Bold)
+                ExamBadges(repository, lemma)
                 val pronunciation = listOf(w.phonetic, w.partOfSpeech).filter { it.isNotBlank() }.joinToString("   ·   ")
                 if (pronunciation.isNotBlank()) Text(pronunciation, fontSize = 15.sp, color = colors.onSurfaceVariant)
             }
@@ -90,7 +145,12 @@ fun WordStudyCardContent(lemma: String, contextSentence: String, repository: Osm
         }
         HorizontalDivider()
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodyMedium) }
+        error?.let { message ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(message, Modifier.weight(1f), color = colors.error, style = MaterialTheme.typography.bodyMedium)
+                Button({ scope.launch { explain(true) } }, enabled = !busy) { Text("重试") }
+            }
+        }
         if (contextSentence.isNotBlank() && contextSentence != example) {
             Text(contextSentence, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
         }

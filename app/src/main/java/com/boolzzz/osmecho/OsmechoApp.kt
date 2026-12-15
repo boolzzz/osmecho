@@ -2,6 +2,7 @@ package com.boolzzz.osmecho
 
 import android.app.Application
 import android.util.Log
+import com.boolzzz.osmecho.domain.VocabTagCatalog
 import com.boolzzz.osmecho.data.db.OsmechoDatabase
 import com.boolzzz.osmecho.data.prefs.AppPreferences
 import com.boolzzz.osmecho.data.repo.OsmechoRepository
@@ -40,7 +41,7 @@ class OsmechoApp : Application() {
         val ingestion = MediaIngestionService(this, ::awaitMediaToolsReady)
         val transcriber = AudioTranscriber(this, llm, ::awaitMediaToolsReady)
 
-        repository = OsmechoRepository(db, prefs, llm, transcriber, appScope, tts, ingestion)
+        repository = OsmechoRepository(db, prefs, llm, transcriber, appScope, tts, ingestion, VocabTagCatalog(this))
         playerController = PlayerController(this)
 
         appScope.launch {
