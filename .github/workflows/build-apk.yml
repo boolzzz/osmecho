@@ -27,14 +27,36 @@ jobs:
         with:
           gradle-version: 8.10.2
 
-      - name: Build Android APK
+      - name: Generate Release Signing Keystore (RSA 2048, V1+V2+V3)
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/osmecho-release.jks" \
+            -storetype PKCS12 \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -alias osmecho \
+            -storepass osmecho_release_2026 \
+            -keypass osmecho_release_2026 \
+            -dname "CN=Osmecho, OU=Learning, O=Boolzzz, L=Shanghai, ST=Shanghai, C=CN"
+
+      - name: Build Signed Release Android APK
+        env:
+          OSMECHO_KEYSTORE_PATH: ${{ runner.temp }}/osmecho-release.jks
+          OSMECHO_STORE_PASSWORD: osmecho_release_2026
+          OSMECHO_KEY_ALIAS: osmecho
+          OSMECHO_KEY_PASSWORD: osmecho_release_2026
         run: gradle assembleRelease --stacktrace
 
-      - name: Prepare APK file
+      - name: Prepare & Verify APK Signature
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/Osmecho-v1.0.0.apk
           ls -lh dist/Osmecho-v1.0.0.apk
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs dist/Osmecho-v1.0.0.apk
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
