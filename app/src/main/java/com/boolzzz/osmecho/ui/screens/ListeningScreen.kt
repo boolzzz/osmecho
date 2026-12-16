@@ -26,8 +26,8 @@ import com.boolzzz.osmecho.ui.components.ActionStrip
 import com.boolzzz.osmecho.ui.components.Paper
 
 @Composable
-fun ListeningScreen(control: PlayerController, session: Listening, close: () -> Unit) {
-    BackHandler(onBack = close)
+fun ListeningScreen(control: PlayerController, session: Listening, handleBack: Boolean = true, close: () -> Unit) {
+    BackHandler(enabled = handleBack, onBack = close)
     val state by control.state.collectAsState()
     val player = control.mediaPlayer
     val options = session.options

@@ -62,7 +62,7 @@ jobs:
           expected=$(sha256sum "$RUNNER_TEMP/cert.der" | cut -d' ' -f1)
           gradle --no-daemon assembleRelease --stacktrace
           mkdir -p dist
-          apk=dist/Osmecho-v1.1.1.apk
+          apk=dist/Osmecho-v1.1.2.apk
           cp app/build/outputs/apk/release/app-release.apk "$apk"
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$signer" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/verify.txt"
@@ -79,7 +79,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Osmecho-APK
-          path: dist/Osmecho-v1.1.1.apk
+          path: dist/Osmecho-v1.1.2.apk
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -88,14 +88,14 @@ jobs:
           name: Osmecho Latest APK
           body: |
             ### Osmecho Android 安装包
-            - 直接点击下方 `Osmecho-v1.1.1.apk` 下载到 Android 手机安装。
-            - 下载链接：`https://github.com/${{ github.repository }}/releases/download/latest/Osmecho-v1.1.1.apk`
-          files: dist/Osmecho-v1.1.1.apk
+            - 直接点击下方 `Osmecho-v1.1.2.apk` 下载到 Android 手机安装。
+            - 下载链接：`https://github.com/${{ github.repository }}/releases/download/latest/Osmecho-v1.1.2.apk`
+          files: dist/Osmecho-v1.1.2.apk
           make_latest: true
 
       - name: Generate Download Summary & QR Code
         run: |
-          APK_URL="https://github.com/${{ github.repository }}/releases/download/latest/Osmecho-v1.1.1.apk"
+          APK_URL="https://github.com/${{ github.repository }}/releases/download/latest/Osmecho-v1.1.2.apk"
           echo "## 🎉 Osmecho APK 构建成功！" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**直链下载：** [$APK_URL]($APK_URL)" >> $GITHUB_STEP_SUMMARY

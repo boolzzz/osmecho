@@ -256,6 +256,8 @@ object TextAnalyzer {
     }
 
     private val excludedNames = """
+        kamala harris obama walz pelosi ohio michigan pennsylvania florida georgia arizona nevada
+        wisconsin virginia gaza palestine iran iraq vietnam afghanistan poland nato
         steve kaufmann vance trump biden elon musk john michael david james robert william richard thomas
         charles daniel matthew anthony mark paul andrew joshua kenneth kevin brian george edward ronald
         timothy jason jeffrey ryan jacob gary nicholas eric stephen jonathan larry justin scott brandon
@@ -279,7 +281,11 @@ object TextAnalyzer {
 
         for ((index, sentence) in sentences.withIndex()) {
             val matches = wordRegex.findAll(sentence)
+            var previousEnd = 0
             for (m in matches) {
+                val sentenceStart = previousEnd == 0 ||
+                    (previousEnd until m.range.first).any { sentence[it] in ".!?。！？" }
+                previousEnd = m.range.last + 1
                 val raw = m.value
                 // Skip contraction fragments like "don't" -> handled via stopWords
                 val baseRaw = raw.lowercase()
@@ -288,10 +294,8 @@ object TextAnalyzer {
                 if (isStopWord(lemma) || baseRaw.removeSuffix("'s") in excludedNames || lemma in excludedNames) continue
                 if (raw.first().isLowerCase()) {
                     lowercase += lemma
-                } else {
-                    var previous = m.range.first - 1
-                    while (previous >= 0 && sentence[previous].isWhitespace()) previous--
-                    if (previous >= 0 && sentence[previous] !in ".!?:\"'[(") capitals += lemma
+                } else if (!sentenceStart) {
+                    capitals += lemma
                 }
                 counts[lemma] = (counts[lemma] ?: 0) + 1
                 if (!firstContext.containsKey(lemma)) {
@@ -301,7 +305,9 @@ object TextAnalyzer {
         }
 
         return counts.entries
-            .filterNot { (lemma, _) -> lemma in capitals && lemma !in lowercase && !catalog.isStandardDictionaryWord(lemma) }
+            .filterNot { (lemma, _) ->
+                lemma !in lowercase && (lemma in capitals || !catalog.isStandardDictionaryWord(lemma))
+            }
             .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
             .map { (lemma, freq) ->
                 AnalyzedWord(

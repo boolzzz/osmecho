@@ -4,7 +4,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import android.app.Activity
 import androidx.activity.compose.BackHandler
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material3.MaterialTheme
 import com.boolzzz.osmecho.ui.screens.ListeningScreen
 import androidx.compose.foundation.layout.fillMaxSize
@@ -50,8 +54,27 @@ fun OsmechoNavApp(
     val playback by playerController.state.collectAsState()
     val listening by playerController.vocab.active.collectAsState()
 
+    val activity = LocalContext.current as? Activity
+    var confirmExit by rememberSaveable { mutableStateOf(false) }
+
+    // Register before child screens so their handlers take precedence.
+    BackHandler {
+        if (currentTab == MainTab.LIBRARY) confirmExit = true
+        else currentTab = MainTab.LIBRARY
+    }
+    if (confirmExit) {
+        AlertDialog(
+            onDismissRequest = { confirmExit = false },
+            title = { Text("退出 Osmecho") },
+            text = { Text("确定要退出 Osmecho 吗？如需后台锁屏精听，可直接按桌面键切至后台。") },
+            dismissButton = { TextButton({ confirmExit = false }) { Text("取消") } },
+            confirmButton = { TextButton({ activity?.finish() }) { Text("退出") } }
+        )
+    }
+
     LaunchedEffect(pendingSharedText) {
         if (!pendingSharedText.isNullOrBlank()) {
+            confirmExit = false
             currentTab = MainTab.LIBRARY
             inspecting = null
             immersive = false
@@ -88,7 +111,7 @@ fun OsmechoNavApp(
                                 { inspecting = it }, { navigateToVideo(it) })
                             MainTab.VOCAB -> VocabGroupsScreen(repository, playerController) { immersive = true }
                             MainTab.PLAYER -> if (listening != null) {
-                                ListeningScreen(playerController, listening!!) { currentTab = MainTab.VOCAB }
+                                ListeningScreen(playerController, listening!!, handleBack = false) { currentTab = MainTab.VOCAB }
                             } else PlayerScreen(playback.currentVideoId, repository, playerController) { inspecting = it }
                             MainTab.SETTINGS -> SettingsScreen(repository)
                         }

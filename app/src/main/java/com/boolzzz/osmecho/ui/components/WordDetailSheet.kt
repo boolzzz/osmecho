@@ -32,11 +32,14 @@ fun ExamBadges(repository: OsmechoRepository, lemma: String) {
     val labels = remember(repository, lemma) { repository.catalog.badges(lemma) }
     if (labels.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = Modifier.horizontalScroll(rememberScrollState())) {
-        labels.forEach { label ->
-            Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                Text(label, Modifier.padding(horizontal = 5.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall)
-            }
-        }
+        labels.forEach { label -> ExamBadge(label) }
+    }
+}
+
+@Composable
+fun ExamBadge(label: String) {
+    Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+        Text(label, Modifier.padding(horizontal = 5.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall)
     }
 }
 

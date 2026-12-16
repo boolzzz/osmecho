@@ -24,7 +24,7 @@ import com.boolzzz.osmecho.domain.ExamLevelFilter
 import com.boolzzz.osmecho.ui.LocalClip
 import com.boolzzz.osmecho.ui.components.*
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun VideoVocabScreen(videoId: Long, repository: OsmechoRepository, onBack: () -> Unit,
     onStartListening: (Long) -> Unit) {
@@ -91,33 +91,39 @@ fun VideoVocabScreen(videoId: Long, repository: OsmechoRepository, onBack: () ->
         if (chosen.isNotEmpty() || progress != null) Surface(color = colors.surface, shadowElevation = 4.dp) {
             Column(Modifier.navigationBarsPadding().padding(horizontal = 12.dp)) {
                 progress?.let { Text(it, Modifier.padding(12.dp)) }
-                if (chosen.isNotEmpty()) ActionStrip {
-                    TextButton({ chosen = emptySet() }) { Text("取消 ${chosen.size}") }
-                    FilledTonalButton(onClick = {
-                        val before = words.filter { it.lemma in chosen }.groupBy { it.status }
-                        val keys = chosen.toList()
-                        chosen = emptySet()
-                        scope.launch {
-                            repository.setWordStatuses(keys, WordStatus.KNOWN)
-                            if (host.showSnackbar("已掌握 ${keys.size} 词", "撤销", duration = SnackbarDuration.Short)
-                                == SnackbarResult.ActionPerformed) {
-                                before.forEach { (status, items) -> repository.setWordStatuses(items.map { it.lemma }, status) }
+                if (chosen.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("已选 ${chosen.size} 词", Modifier.weight(1f))
+                        TextButton({ chosen = emptySet() }) { Text("取消选择") }
+                    }
+                    val compact = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(modifier = Modifier.weight(1f), contentPadding = compact, onClick = {
+                            val before = words.filter { it.lemma in chosen }.groupBy { it.status }
+                            val keys = chosen.toList()
+                            chosen = emptySet()
+                            scope.launch {
+                                repository.setWordStatuses(keys, WordStatus.KNOWN)
+                                if (host.showSnackbar("已掌握 ${keys.size} 词", "撤销", duration = SnackbarDuration.Short)
+                                    == SnackbarResult.ActionPerformed) {
+                                    before.forEach { (status, items) -> repository.setWordStatuses(items.map { it.lemma }, status) }
+                                }
                             }
-                        }
-                    }) { Text("已掌握") }
-                    OutlinedButton({ picking = true }) { Text("加入分组") }
-                    Button(enabled = progress == null, onClick = {
-                        val keys = chosen.toList()
-                        chosen = emptySet()
-                        scope.launch {
-                            progress = "准备词解…"
-                            val result = repository.generateBatchExplanations(keys, contexts) {
-                                progress = "英英词解  ${it.completed} / ${it.total}"
+                        }) { Text("已掌握") }
+                        OutlinedButton({ picking = true }, modifier = Modifier.weight(1f), contentPadding = compact) { Text("加入分组") }
+                        Button(modifier = Modifier.weight(1f), contentPadding = compact, enabled = progress == null, onClick = {
+                            val keys = chosen.toList()
+                            chosen = emptySet()
+                            scope.launch {
+                                progress = "准备词解…"
+                                val result = repository.generateBatchExplanations(keys, contexts) {
+                                    progress = "英英词解  ${it.completed} / ${it.total}"
+                                }
+                                progress = null
+                                host.showSnackbar(result.fold({ "已新增 $it 条词解" }, { it.message ?: "生成失败" }))
                             }
-                            progress = null
-                            host.showSnackbar(result.fold({ "已新增 $it 条词解" }, { it.message ?: "生成失败" }))
-                        }
-                    }) { Text("生成英英词解") }
+                        }) { Text("生成词解") }
+                    }
                 }
             }
         }
@@ -166,12 +172,8 @@ fun VideoVocabScreen(videoId: Long, repository: OsmechoRepository, onBack: () ->
                         Checkbox(w.lemma in chosen, { checked ->
                             chosen = if (checked) chosen + w.lemma else chosen - w.lemma
                         })
-                        Column(Modifier.weight(1f)) {
-                            Text(w.lemma, style = MaterialTheme.typography.titleLarge)
-                            ExamBadges(repository, w.lemma)
-                            if (w.phonetic.isNotBlank()) Text(w.phonetic, color = colors.onSurfaceVariant)
-                        }
-                        Text("${w.frequency} 次 · ${WordStatus.label(w.status)}", style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                        Text(w.lemma, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         IconButton({ scope.launch { repository.speakWord(w.lemma) } }) { Icon(Icons.Default.VolumeUp, "发音") }
                         if (w.status != WordStatus.KNOWN) IconButton({
                             chosen = chosen - w.lemma
@@ -187,6 +189,15 @@ fun VideoVocabScreen(videoId: Long, repository: OsmechoRepository, onBack: () ->
                             }
                         }) { Icon(Icons.Default.Check, "标记已掌握", tint = colors.primary) }
                     }
+                    val badges = remember(repository, w.lemma) { repository.catalog.badges(w.lemma) }
+                    FlowRow(Modifier.fillMaxWidth().padding(start = 48.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("${w.frequency} 次 · ${WordStatus.label(w.status)}",
+                            style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                        badges.forEach { ExamBadge(it) }
+                    }
+                    if (w.phonetic.isNotBlank()) Text(w.phonetic, color = colors.onSurfaceVariant)
                     if (w.shortDefEn.isNotBlank()) Text(w.shortDefEn)
                     if (w.firstContextSentence.isNotBlank()) Text("▶  ${formatDuration(w.firstStartMs)}  ${w.firstContextSentence}",
                         Modifier.fillMaxWidth().clickable { jump(videoId, w.firstStartMs) }.padding(vertical = 6.dp),

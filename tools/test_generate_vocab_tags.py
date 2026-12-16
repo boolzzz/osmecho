@@ -13,10 +13,15 @@ class VocabularyTest(unittest.TestCase):
         dictionary = ("word,tag,frq\nzone,zk,\nability,gk cet4,2000\nrare,gre toefl,0\n"
                       "often,,1500\nfirst,,1\nacademic,cet6 ielts,1501\nrank,,3000\n"
                       "zero,,0\nNew,zk,100\ntwo-words,cet4,1\n")
-        exam = '[{"name":"Academic"},{"name":"unique"},{"name":"two words"}]'
+        exam = '[{"name":"academic"},{"name":"unique"},{"name":"two words"}]'
         self.assertEqual(vocab.build_index(dictionary, exam),
                          "ability\tB4\t2000\nacademic\t6I8\t1501\nfirst\tB\t1\n"
                          "often\tB\t1500\nrank\t\t3000\nrare\tTG\t0\nunique\t8\t0\nzone\tB\t0\n")
+
+    def test_skip_proper_names(self):
+        dictionary = "word,tag,frq\neconomy,cet4,2001\n Harris ,zk,1\nObama,gre,1\nbrown,,1800\n"
+        exam = '[{"name":" Kamala "},{"name":"London"},{"name":"Brown"},{"name":"economy"}]'
+        self.assertEqual(vocab.build_index(dictionary, exam), "brown\t\t1800\neconomy\t48\t2001\n")
 
     def test_keep_existing_on_failure(self):
         with TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
@@ -46,6 +51,10 @@ class VocabularyTest(unittest.TestCase):
         rows = vocab.OUTPUT.read_text(encoding="utf8").splitlines()
         words = [row.split("\t")[0] for row in rows]
         self.assertEqual(words, sorted(set(words)))
+        self.assertFalse(set(words) & set(
+            "kamala harris obama walz pelosi ohio michigan pennsylvania florida georgia arizona nevada "
+            "wisconsin virginia israel gaza palestine iran iraq vietnam mexico afghanistan germany poland nato london".split()
+        ))
         for row in rows:
             self.assertRegex(row, r"^[a-z]+\t[B46ITG8]*\t[0-9]+$")
         self.assertGreaterEqual(sum("B" in row for row in rows), 300)

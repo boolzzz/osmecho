@@ -19,11 +19,18 @@ def download(url):
         return response.read().decode("utf-8-sig")
 
 
+def dictionary_word(value):
+    raw = value.strip()
+    if not raw or raw[0].isupper() or not WORD.fullmatch(raw):
+        return None
+    return raw
+
+
 def build_index(dictionary, exam):
     entries = {}
     for row in csv.DictReader(io.StringIO(dictionary)):
-        word = row["word"].strip()
-        if not WORD.fullmatch(word):
+        word = dictionary_word(row["word"])
+        if not word:
             continue
         tags = set(row["tag"].split())
         rank = max(0, int(row["frq"].strip() or 0))
@@ -35,8 +42,7 @@ def build_index(dictionary, exam):
             entries[word] = (previous | flags, min(old_rank, rank) if old_rank and rank else old_rank or rank)
     if not entries:
         raise ValueError("Empty ECDICT index")
-    names = {item["name"].strip().lower() for item in json.loads(exam)}
-    names = {word for word in names if WORD.fullmatch(word)}
+    names = {word for item in json.loads(exam) if (word := dictionary_word(item["name"]))}
     if not names:
         raise ValueError("Empty TEM8 index")
     for word in names:
