@@ -12,19 +12,19 @@
 
 ### 第 1 步：直接下载最新版 APK
 
-**[⬇️ 手机点这里下载 Osmecho v1.1.2（APK）](https://github.com/boolzzz/osmecho/releases/download/latest/Osmecho-v1.1.2.apk)** · [打不开？去 Releases 发布页下载](https://github.com/boolzzz/osmecho/releases/latest)
+**[⬇️ 手机点这里下载 最新版 Osmecho（APK）](https://github.com/boolzzz/osmecho/releases/download/latest/Osmecho-latest.apk)** · [打不开？去 Releases 发布页下载](https://github.com/boolzzz/osmecho/releases/latest)
 
 在电脑上看？用安卓手机扫码，直接下载安装包：
 
-![扫码下载 Osmecho v1.1.2 安卓安装包](https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=https://github.com/boolzzz/osmecho/releases/download/latest/Osmecho-v1.1.2.apk)
+![扫码下载 最新版 Osmecho 安卓安装包](https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=https://github.com/boolzzz/osmecho/releases/download/latest/Osmecho-latest.apk)
 
 ### 第 2 步：安装到 Android 手机
 
-下载完成后，点开 `Osmecho-v1.1.2.apk`，按提示允许当前浏览器或文件管理器「安装未知来源应用」，返回点**「安装」**，装好后点**「打开」**。
+下载完成后，点开 `Osmecho-latest.apk`，按提示允许当前浏览器或文件管理器「安装未知来源应用」，返回点**「安装」**，装好后点**「打开」**。
 
 > **国产手机（vivo / 华为 / 小米等）常见拦截，试试这 10 秒操作：** 如果提示「未备案」「缺乏开发者证书」或「安全检测拦截」，先确认安装包来自上方项目发布页。开启**飞行模式并断开 Wi-Fi**，打开手机自带的**「文件管理 → 下载」**，点 APK 安装，装完关闭飞行模式即可。若明确提示病毒或恶意软件，请停止安装。
 
-**以后更新不用卸载。** 从同一发布页下载新版，直接覆盖安装，视频和词库都会保留。若提示签名冲突，请勿卸载，避免丢失本地数据。
+**以后更新不用卸载。** 上方链接和二维码始终指向最新版 `Osmecho-latest.apk`。重新下载并覆盖安装即可，视频和词库都会保留。若提示签名冲突，请勿卸载，避免丢失本地数据。
 
 ## 🚀 首次打开 3 分钟上手配置（0 元免费可用）
 
